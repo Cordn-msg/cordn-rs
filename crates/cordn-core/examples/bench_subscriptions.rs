@@ -145,7 +145,7 @@ fn expected_backlog_count(after_cursor: i64, backlog_per_group: usize) -> usize 
 }
 
 /// N independent single-group streams, each consuming backlog (via fetch) + live
-/// (via the live-tail subscription). Mirrors TS `benchmarkSingleSubscriptions`.
+/// (via the backlog+live subscription). Mirrors TS `benchmarkSingleSubscriptions`.
 async fn benchmark_single_subscriptions(seeded: &Seeded, cfg: &Config) {
     let after_cursor = seeded.groups[0].1;
     let expected_per_group =

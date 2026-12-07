@@ -37,6 +37,7 @@ fn kp(
     published_at: i64,
 ) -> PublishedKeyPackageRecord {
     PublishedKeyPackageRecord {
+        sequence: None,
         stable_pubkey: stable_pubkey.to_string(),
         // Opaque to storage; arbitrary non-empty bytes prove verbatim storage.
         key_package_bytes: vec![0xde, 0xad, 0xbe, 0xef],
@@ -57,6 +58,7 @@ fn welcome(
     join_after_cursor: Option<i64>,
 ) -> WelcomeQueueRecord {
     WelcomeQueueRecord {
+        sequence: None,
         target_stable_pubkey: target.to_string(),
         key_package_reference: kp_ref.to_string(),
         welcome_bytes: vec![0x00, 0x01, 0x02, 0x03],
@@ -67,6 +69,7 @@ fn welcome(
 
 fn jr(group: &str, requester: &str, kp_ref: &str, created_at: i64) -> JoinRequestRecord {
     JoinRequestRecord {
+        sequence: None,
         group_id: group.to_string(),
         requester_stable_pubkey: requester.to_string(),
         key_package_ref: kp_ref.to_string(),
@@ -92,6 +95,52 @@ fn append(
 // ── key packages ─────────────────────────────────────────────────────
 
 #[test]
+fn keyset_pages_survive_deleted_cursor_records_and_filter_identities() {
+    each_backend(|storage| {
+        let first = storage
+            .publish_key_package(kp("alice", "a1", false, 1))
+            .unwrap();
+        storage
+            .publish_key_package(kp("bob", "b1", false, 2))
+            .unwrap();
+        let last = storage
+            .publish_key_package(kp("alice", "a2", false, 3))
+            .unwrap();
+        let first_sequence = first.sequence.unwrap();
+        storage.remove_key_package("a1").unwrap();
+        let page = storage
+            .list_key_packages_page(
+                first_sequence,
+                last.sequence.unwrap() + 1,
+                Some(&["alice".to_string()]),
+                10,
+            )
+            .unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].key_package_ref, "a2");
+    });
+}
+
+#[test]
+fn bounded_reads_preserve_group_order_and_upper_bounds() {
+    each_backend(|storage| {
+        append(storage, "g", vec![1], 1);
+        append(storage, "g", vec![2], 2);
+        append(storage, "g", vec![3], 3);
+        let page = storage.list_group_messages_page("g", 0, 3, 1).unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].cursor, 1);
+        assert!(storage.list_group_messages_page("g", 1, 3, 10).unwrap()[0].cursor == 2);
+        assert!(storage
+            .list_group_messages_page("g", 2, 3, 10)
+            .unwrap()
+            .is_empty());
+    });
+}
+
+// ── key packages ─────────────────────────────────────────────────────
+
+#[test]
 fn publishes_lists_consumes_in_fifo_order() {
     each_backend(|storage| {
         storage
@@ -105,7 +154,7 @@ fn publishes_lists_consumes_in_fifo_order() {
         assert_eq!(for_identity.len(), 2);
         assert_eq!(
             storage
-                .list_all_key_packages()
+                .list_all_key_packages(None)
                 .unwrap()
                 .iter()
                 .map(|r| r.key_package_ref.clone())

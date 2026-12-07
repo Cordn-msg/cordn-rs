@@ -7,7 +7,6 @@
 use rmcp::{
     handler::server::wrapper::Parameters,
     model::{CallToolResult, ErrorData, Implementation, ServerCapabilities},
-    schemars,
     service::{RequestContext, RoleServer},
     tool, tool_handler, tool_router, ServerHandler,
 };
@@ -19,8 +18,8 @@ use contextvm_sdk::transport::server::{ClientPubkey, InboundEvent};
 
 use cordn_core::contracts::{
     ConsumeKeyPackageInput, FetchManyGroupMessagesInput, FetchManyPendingJoinRequestsInput,
-    FetchPendingWelcomesInput, NostrEvent, PostGroupMessageInput, PublishKeyPackageInput,
-    RemoveKeyPackagesInput, StoreJoinRequestInput, StoreWelcomeInput,
+    FetchPendingWelcomesInput, ListAvailableKeyPackagesInput, NostrEvent, PostGroupMessageInput,
+    PublishKeyPackageInput, RemoveKeyPackagesInput, StoreJoinRequestInput, StoreWelcomeInput,
     SubscribeManyGroupMessagesInput,
 };
 
@@ -37,9 +36,6 @@ impl CordnServer {
         Self { adapter }
     }
 }
-
-#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
-struct EmptyInput {}
 
 /// Adapts the rmcp `OpenStreamWriter` to the adapter's [`MessageSink`] trait.
 struct StreamWriter(OpenStreamWriter);
@@ -122,13 +118,13 @@ impl CordnServer {
     )]
     async fn kp_list(
         &self,
-        Parameters(_): Parameters<EmptyInput>,
+        Parameters(input): Parameters<ListAvailableKeyPackagesInput>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         let pubkey = client_pubkey(&ctx)?;
         let out = self
             .adapter
-            .list_available_key_packages(&pubkey)
+            .list_available_key_packages(input, &pubkey)
             .map_err(adapter_error)?;
         Ok(structured(out))
     }

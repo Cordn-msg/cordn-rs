@@ -146,6 +146,9 @@ process environment. Unset values use the defaults below.
 | `CORDN_RATE_LIMIT_REFILL_PER_MINUTE` | `500` | Tokens added per minute. |
 | `CORDN_RATE_LIMIT_BURST` | `160` | Bucket capacity. |
 | `CORDN_RATE_LIMIT_IDLE_TTL_SECONDS` | `3600` | Idle-identity state retention. |
+| `CORDN_INBOUND_BYTE_LIMIT_ENABLED` | `true` | Server-wide inbound MLS payload byte limiting. |
+| `CORDN_MAX_INBOUND_BYTES_PER_MINUTE` | `33554432` | Server-wide inbound byte refill rate. |
+| `CORDN_MAX_INBOUND_BYTES_BURST` | `8388608` | Server-wide inbound byte bucket capacity. |
 | `CORDN_MAX_KEY_PACKAGES_PER_IDENTITY` | `50` | Max published key packages per identity. |
 | `CORDN_MAX_LAST_RESORT_KEY_PACKAGES_PER_IDENTITY` | `1` | Max last-resort key packages per identity. |
 | `CORDN_LOG_ABUSE_REJECTIONS` | `true` | Log rate-limit/quota rejections. |

@@ -15,8 +15,8 @@ use crate::storage::{
 };
 use crate::types::{
     ConsumedJoinRequestRef, ConsumedJoinRequestWithGroupRef, ConsumedWelcomeRef,
-    FetchGroupMessagesInput, GroupMessageRecord, JoinRequestRecord, PublishedKeyPackageRecord,
-    WelcomeQueueRecord,
+    FetchGroupMessagesInput, GroupMessageRecord, GroupRoutingRecord, JoinRequestRecord,
+    PublishedKeyPackageMetadata, PublishedKeyPackageRecord, WelcomeQueueRecord,
 };
 
 struct GroupLog {
@@ -38,6 +38,7 @@ struct InMemoryInner {
     welcomes_by_identity: IndexMap<String, Vec<WelcomeQueueRecord>>,
     join_requests_by_group: IndexMap<String, Vec<JoinRequestRecord>>,
     groups: IndexMap<String, GroupLog>,
+    next_sequence: i64,
 }
 
 impl Default for InMemoryInner {
@@ -47,7 +48,18 @@ impl Default for InMemoryInner {
             welcomes_by_identity: IndexMap::new(),
             join_requests_by_group: IndexMap::new(),
             groups: IndexMap::new(),
+            next_sequence: 1,
         }
+    }
+}
+
+fn metadata(record: &PublishedKeyPackageRecord) -> PublishedKeyPackageMetadata {
+    PublishedKeyPackageMetadata {
+        sequence: record.sequence,
+        stable_pubkey: record.stable_pubkey.clone(),
+        key_package_ref: record.key_package_ref.clone(),
+        is_last_resort: record.is_last_resort,
+        published_at: record.published_at,
     }
 }
 
@@ -99,9 +111,11 @@ fn locate_by_ref(
 impl CoordinatorStorage for InMemoryCoordinatorStorage {
     fn publish_key_package(
         &self,
-        record: PublishedKeyPackageRecord,
+        mut record: PublishedKeyPackageRecord,
     ) -> Result<PublishedKeyPackageRecord, StorageError> {
         let mut inner = self.inner.lock().unwrap();
+        record.sequence = Some(inner.next_sequence);
+        inner.next_sequence += 1;
         inner
             .key_packages_by_identity
             .entry(record.stable_pubkey.clone())
@@ -122,14 +136,47 @@ impl CoordinatorStorage for InMemoryCoordinatorStorage {
             .unwrap_or_default())
     }
 
-    fn list_all_key_packages(&self) -> Result<Vec<PublishedKeyPackageRecord>, StorageError> {
+    fn list_all_key_packages(
+        &self,
+        stable_pubkeys: Option<&[String]>,
+    ) -> Result<Vec<PublishedKeyPackageMetadata>, StorageError> {
         let inner = self.inner.lock().unwrap();
-        Ok(inner
+        let mut records: Vec<_> = inner
             .key_packages_by_identity
             .values()
             .flatten()
-            .cloned()
+            .filter(|r| stable_pubkeys.is_none_or(|keys| keys.contains(&r.stable_pubkey)))
+            .map(metadata)
+            .collect();
+        records.sort_by_key(|r| r.sequence);
+        Ok(records)
+    }
+
+    fn list_key_packages_page(
+        &self,
+        after_sequence: i64,
+        before_sequence: i64,
+        stable_pubkeys: Option<&[String]>,
+        limit: usize,
+    ) -> Result<Vec<PublishedKeyPackageMetadata>, StorageError> {
+        Ok(self
+            .list_all_key_packages(stable_pubkeys)?
+            .into_iter()
+            .filter(|r| {
+                r.sequence
+                    .is_some_and(|s| s > after_sequence && s < before_sequence)
+            })
+            .take(limit)
             .collect())
+    }
+
+    fn get_last_key_package_sequence(&self) -> Result<i64, StorageError> {
+        Ok(self
+            .list_all_key_packages(None)?
+            .iter()
+            .filter_map(|r| r.sequence)
+            .max()
+            .unwrap_or(0))
     }
 
     fn get_key_package(
@@ -216,9 +263,11 @@ impl CoordinatorStorage for InMemoryCoordinatorStorage {
 
     fn store_welcome(
         &self,
-        record: WelcomeQueueRecord,
+        mut record: WelcomeQueueRecord,
     ) -> Result<WelcomeQueueRecord, StorageError> {
         let mut inner = self.inner.lock().unwrap();
+        record.sequence = Some(inner.next_sequence);
+        inner.next_sequence += 1;
         inner
             .welcomes_by_identity
             .entry(record.target_stable_pubkey.clone())
@@ -258,6 +307,46 @@ impl CoordinatorStorage for InMemoryCoordinatorStorage {
         Ok(out)
     }
 
+    fn consume_pending_welcomes(
+        &self,
+        target_stable_pubkey: &str,
+        consumed: &[ConsumedWelcomeRef],
+    ) -> Result<(), StorageError> {
+        self.fetch_pending_welcomes(target_stable_pubkey, consumed)
+            .map(|_| ())
+    }
+
+    fn list_pending_welcomes_page(
+        &self,
+        target_stable_pubkey: &str,
+        after_sequence: i64,
+        before_sequence: i64,
+        limit: usize,
+    ) -> Result<Vec<WelcomeQueueRecord>, StorageError> {
+        let inner = self.inner.lock().unwrap();
+        Ok(inner
+            .welcomes_by_identity
+            .get(target_stable_pubkey)
+            .into_iter()
+            .flatten()
+            .filter(|r| {
+                r.sequence
+                    .is_some_and(|s| s > after_sequence && s < before_sequence)
+            })
+            .take(limit)
+            .cloned()
+            .collect())
+    }
+
+    fn get_last_welcome_sequence(&self, target_stable_pubkey: &str) -> Result<i64, StorageError> {
+        Ok(self
+            .fetch_pending_welcomes(target_stable_pubkey, &[])?
+            .iter()
+            .filter_map(|r| r.sequence)
+            .max()
+            .unwrap_or(0))
+    }
+
     fn delete_expired_welcomes(&self, max_age_threshold: i64) -> Result<usize, StorageError> {
         if max_age_threshold <= 0 {
             return Ok(0);
@@ -281,7 +370,7 @@ impl CoordinatorStorage for InMemoryCoordinatorStorage {
 
     fn store_join_request(
         &self,
-        record: JoinRequestRecord,
+        mut record: JoinRequestRecord,
     ) -> Result<JoinRequestRecord, StorageError> {
         let mut inner = self.inner.lock().unwrap();
         let existing = inner
@@ -300,17 +389,23 @@ impl CoordinatorStorage for InMemoryCoordinatorStorage {
             // makes the admin accept with the requester's current key package.
             existing.key_package_ref = record.key_package_ref.clone();
             existing.created_at = record.created_at;
-            return Ok(record);
+            return Ok(existing.clone());
         }
 
-        let records = inner
+        if inner
             .join_requests_by_group
-            .entry(record.group_id.clone())
-            .or_default();
-        if records.len() >= MAX_PENDING_JOIN_REQUESTS_PER_GROUP {
+            .get(&record.group_id)
+            .is_some_and(|records| records.len() >= MAX_PENDING_JOIN_REQUESTS_PER_GROUP)
+        {
             return Err(StorageError::TooManyPendingJoinRequests);
         }
-        records.push(record.clone());
+        record.sequence = Some(inner.next_sequence);
+        inner.next_sequence += 1;
+        inner
+            .join_requests_by_group
+            .entry(record.group_id.clone())
+            .or_default()
+            .push(record.clone());
         Ok(record)
     }
 
@@ -341,6 +436,46 @@ impl CoordinatorStorage for InMemoryCoordinatorStorage {
             inner.join_requests_by_group.shift_remove(group_id);
         }
         Ok(out)
+    }
+
+    fn consume_pending_join_requests(
+        &self,
+        group_id: &str,
+        consumed: &[ConsumedJoinRequestRef],
+    ) -> Result<(), StorageError> {
+        self.fetch_pending_join_requests(group_id, consumed)
+            .map(|_| ())
+    }
+
+    fn list_pending_join_requests_page(
+        &self,
+        group_id: &str,
+        after_sequence: i64,
+        before_sequence: i64,
+        limit: usize,
+    ) -> Result<Vec<JoinRequestRecord>, StorageError> {
+        let inner = self.inner.lock().unwrap();
+        Ok(inner
+            .join_requests_by_group
+            .get(group_id)
+            .into_iter()
+            .flatten()
+            .filter(|r| {
+                r.sequence
+                    .is_some_and(|s| s > after_sequence && s < before_sequence)
+            })
+            .take(limit)
+            .cloned()
+            .collect())
+    }
+
+    fn get_last_join_request_sequence(&self, group_id: &str) -> Result<i64, StorageError> {
+        Ok(self
+            .fetch_pending_join_requests(group_id, &[])?
+            .iter()
+            .filter_map(|r| r.sequence)
+            .max()
+            .unwrap_or(0))
     }
 
     fn fetch_many_pending_join_requests(
@@ -427,6 +562,36 @@ impl CoordinatorStorage for InMemoryCoordinatorStorage {
             })
             .unwrap_or_default();
         Ok(out)
+    }
+
+    fn list_group_messages_page(
+        &self,
+        group_id: &str,
+        after_cursor: i64,
+        before_cursor: i64,
+        limit: usize,
+    ) -> Result<Vec<GroupMessageRecord>, StorageError> {
+        let inner = self.inner.lock().unwrap();
+        Ok(inner
+            .groups
+            .get(group_id)
+            .into_iter()
+            .flat_map(|log| &log.messages)
+            .filter(|m| m.cursor > after_cursor && m.cursor < before_cursor)
+            .take(limit)
+            .cloned()
+            .collect())
+    }
+
+    fn get_group_routing(
+        &self,
+        group_id: &str,
+    ) -> Result<Option<GroupRoutingRecord>, StorageError> {
+        let inner = self.inner.lock().unwrap();
+        Ok(inner.groups.get(group_id).map(|log| GroupRoutingRecord {
+            group_id: group_id.to_owned(),
+            last_message_cursor: log.next_cursor - 1,
+        }))
     }
 
     fn fetch_many_group_messages(

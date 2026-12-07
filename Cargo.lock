@@ -319,6 +319,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base64",
+ "bech32",
  "contextvm-sdk",
  "cordn-core",
  "hex",

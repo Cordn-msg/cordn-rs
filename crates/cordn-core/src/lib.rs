@@ -34,6 +34,6 @@ pub use storage::{
 };
 pub use types::{
     ConsumedJoinRequestRef, ConsumedJoinRequestWithGroupRef, ConsumedWelcomeRef,
-    FetchGroupMessagesInput, GroupMessageRecord, JoinRequestRecord, PublishedKeyPackageRecord,
-    WelcomeQueueRecord,
+    FetchGroupMessagesInput, GroupMessageRecord, GroupRoutingRecord, JoinRequestRecord,
+    PublishedKeyPackageMetadata, PublishedKeyPackageRecord, WelcomeQueueRecord,
 };

@@ -6,7 +6,7 @@
 //! subscriber actually feels between a post landing and the record arriving.
 //!
 //! current_thread runtime mirrors Node's single-threaded model. The post pushes
-//! the record into the subscriber's unbounded channel synchronously, so the
+//! the record into the subscriber's bounded channel synchronously, so the
 //! following `recv().await` returns the already-buffered record on its first
 //! poll (no real yield) — the sample is the channel-push + wake + poll cost.
 //!

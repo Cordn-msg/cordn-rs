@@ -34,6 +34,12 @@ fn abuse_default() -> AbuseProtectionConfig {
             burst: 1_000_000,
             idle_ttl_ms: 3_600_000,
         },
+        inbound_byte_rate: cordn_server::config::RateLimitConfig {
+            enabled: false,
+            refill_per_minute: 0,
+            burst: 0,
+            idle_ttl_ms: 0,
+        },
         key_package_quota: cordn_server::config::KeyPackageQuotaConfig {
             max_per_identity: 50,
             max_last_resort_per_identity: 1,
@@ -246,6 +252,7 @@ async fn quota_rejects_beyond_max_per_identity() {
     });
     let abuse = AbuseProtectionConfig {
         rate_limit: abuse_default().rate_limit,
+        inbound_byte_rate: abuse_default().inbound_byte_rate,
         key_package_quota: cordn_server::config::KeyPackageQuotaConfig {
             max_per_identity: 2,
             max_last_resort_per_identity: 1,
@@ -306,7 +313,13 @@ async fn store_then_fetch_welcome_round_trip() {
     )
     .unwrap();
     let out = a
-        .fetch_pending_welcomes(FetchPendingWelcomesInput { consumed: None }, ALICE)
+        .fetch_pending_welcomes(
+            FetchPendingWelcomesInput {
+                consumed: None,
+                ..Default::default()
+            },
+            ALICE,
+        )
         .unwrap();
     assert_eq!(out.welcomes.len(), 1);
     assert_eq!(out.welcomes[0].kp_ref, "kp-1");
@@ -333,7 +346,9 @@ async fn post_then_fetch_group_messages_round_trip() {
                 groups: vec![FetchGroupMessagesInput {
                     gid: "g".into(),
                     after: None,
+                    before: None,
                 }],
+                limit: None,
             },
             ALICE,
         )
@@ -366,7 +381,9 @@ async fn fetch_many_group_messages_rejects_non_positive_after_cursor() {
                 groups: vec![FetchGroupMessagesInput {
                     gid: "g".into(),
                     after,
+                    before: None,
                 }],
+                limit: None,
             },
             ALICE,
         )
@@ -451,6 +468,7 @@ async fn subscribe_many_streams_backlog_then_live_then_closes() {
             groups: vec![FetchGroupMessagesInput {
                 gid: "g".into(),
                 after: None,
+                before: None,
             }],
         },
         ALICE,
@@ -505,10 +523,12 @@ async fn subscribe_many_streams_merged_groups() {
                 FetchGroupMessagesInput {
                     gid: "ga".into(),
                     after: None,
+                    before: None,
                 },
                 FetchGroupMessagesInput {
                     gid: "gb".into(),
                     after: None,
+                    before: None,
                 },
             ],
         },
@@ -543,6 +563,7 @@ async fn rate_limit_denies_when_bucket_empty() {
             burst: 1,
             idle_ttl_ms: 0,
         },
+        inbound_byte_rate: abuse_default().inbound_byte_rate,
         key_package_quota: cordn_server::config::KeyPackageQuotaConfig {
             max_per_identity: 50,
             max_last_resort_per_identity: 1,
@@ -551,10 +572,473 @@ async fn rate_limit_denies_when_bucket_empty() {
     };
     let a = Arc::new(CoordinatorAdapter::new(coord, abuse, now));
     // First call consumes the single burst token.
-    a.list_available_key_packages(ALICE).unwrap();
+    a.list_available_key_packages(ListAvailableKeyPackagesInput::default(), ALICE)
+        .unwrap();
     // Second call is denied.
-    let err = a.list_available_key_packages(ALICE).unwrap_err();
+    let err = a
+        .list_available_key_packages(ListAvailableKeyPackagesInput::default(), ALICE)
+        .unwrap_err();
     assert!(matches!(err, cordn_server::AdapterError::RateLimitExceeded));
+}
+
+#[tokio::test]
+async fn oversized_stream_record_is_fragmented_without_losing_newline_framing() {
+    let (a, _t) = adapter();
+    a.post_group_message(
+        PostGroupMessageInput {
+            gid: "g".into(),
+            msg_64: base64_encode(&vec![7; 100_000]),
+        },
+        ALICE,
+    )
+    .unwrap();
+    let (sink, active) = CollectSink::new();
+    let subscribe = a.subscribe_many_group_messages(
+        SubscribeManyGroupMessagesInput {
+            groups: vec![FetchGroupMessagesInput {
+                gid: "g".into(),
+                ..Default::default()
+            }],
+        },
+        ALICE,
+        &sink,
+    );
+    let driver = async move {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        active.store(false, Ordering::SeqCst);
+    };
+    let (result, ()) = tokio::join!(subscribe, driver);
+    result.unwrap();
+    let fragments = sink.take();
+    assert!(fragments.len() > 1);
+    assert!(fragments.iter().all(|fragment| fragment.len() <= 8_000));
+    let wire = fragments.concat();
+    assert!(wire.ends_with('\n'));
+    let record: GroupMessage = serde_json::from_str(wire.trim_end()).unwrap();
+    assert_eq!(record.msg_64, base64_encode(&vec![7; 100_000]));
+}
+
+// ── pagination, search, and admission bounds ───────────────────────
+
+fn seed_kp(a: &CoordinatorAdapter, identity: &str, kp_ref: &str) {
+    a.coordinator()
+        .publish_key_package(CorePublishInput {
+            stable_pubkey: identity.into(),
+            key_package_bytes: vec![1],
+            key_package_ref: kp_ref.into(),
+            is_last_resort: false,
+            publication_event: serde_json::Value::Null,
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn key_package_pages_keep_search_and_snapshot() {
+    let (a, _t) = adapter();
+    seed_kp(&a, ALICE, "a1");
+    seed_kp(&a, BOB, "b1");
+    seed_kp(&a, ALICE, "a2");
+    let npub = bech32::encode::<bech32::Bech32>(
+        bech32::Hrp::parse("npub").unwrap(),
+        &hex::decode(ALICE).unwrap(),
+    )
+    .unwrap();
+    let first = a
+        .list_available_key_packages(
+            ListAvailableKeyPackagesInput {
+                search: Some(vec![npub]),
+                cursor: None,
+                limit: Some(1),
+            },
+            ALICE,
+        )
+        .unwrap();
+    assert_eq!(first.key_packages[0].kp_ref, "a1");
+    let next = first.next.unwrap();
+    assert_eq!(next.search, Some(vec![ALICE.to_string()]));
+    seed_kp(&a, ALICE, "a3");
+    let second = a
+        .list_available_key_packages(
+            ListAvailableKeyPackagesInput {
+                search: next.search,
+                cursor: Some(next.cursor),
+                limit: Some(next.limit),
+            },
+            ALICE,
+        )
+        .unwrap();
+    assert_eq!(
+        second
+            .key_packages
+            .iter()
+            .map(|kp| kp.kp_ref.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a2"]
+    );
+    assert!(second.next.is_none());
+}
+
+#[tokio::test]
+async fn welcome_pages_exclude_writes_after_snapshot() {
+    let (a, _t) = adapter();
+    for byte in 1..=3 {
+        a.store_welcome(
+            StoreWelcomeInput {
+                target_pk: ALICE.into(),
+                kp_ref: "kp".into(),
+                welcome_64: base64_encode(&[byte]),
+                after: None,
+            },
+            BOB,
+        )
+        .unwrap();
+    }
+    let first = a
+        .fetch_pending_welcomes(
+            FetchPendingWelcomesInput {
+                limit: Some(2),
+                ..Default::default()
+            },
+            ALICE,
+        )
+        .unwrap();
+    assert_eq!(first.welcomes.len(), 2);
+    a.store_welcome(
+        StoreWelcomeInput {
+            target_pk: ALICE.into(),
+            kp_ref: "kp".into(),
+            welcome_64: base64_encode(&[4]),
+            after: None,
+        },
+        BOB,
+    )
+    .unwrap();
+    let next = first.next.unwrap();
+    let second = a
+        .fetch_pending_welcomes(
+            FetchPendingWelcomesInput {
+                cursor: Some(next.cursor),
+                limit: Some(next.limit),
+                consumed: None,
+            },
+            ALICE,
+        )
+        .unwrap();
+    assert_eq!(second.welcomes.len(), 1);
+    assert_eq!(second.welcomes[0].welcome_64, base64_encode(&[3]));
+    assert!(second.next.is_none());
+}
+
+#[tokio::test]
+async fn message_pages_preserve_unreached_groups_and_snapshot() {
+    let (a, _t) = adapter();
+    for gid in ["ga", "gb"] {
+        for byte in 1..=2 {
+            a.post_group_message(
+                PostGroupMessageInput {
+                    gid: gid.into(),
+                    msg_64: base64_encode(&[byte]),
+                },
+                ALICE,
+            )
+            .unwrap();
+        }
+    }
+    let first = a
+        .fetch_many_group_messages(
+            FetchManyGroupMessagesInput {
+                groups: ["ga", "gb"]
+                    .into_iter()
+                    .map(|gid| FetchGroupMessagesInput {
+                        gid: gid.into(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                limit: Some(3),
+            },
+            ALICE,
+        )
+        .unwrap();
+    assert_eq!(first.messages.len(), 3);
+    let next = first.next.unwrap();
+    assert_eq!(next.groups.len(), 1);
+    assert_eq!(next.groups[0].gid, "gb");
+    assert_eq!(next.groups[0].after, Some(1));
+    a.post_group_message(
+        PostGroupMessageInput {
+            gid: "gb".into(),
+            msg_64: base64_encode(&[3]),
+        },
+        ALICE,
+    )
+    .unwrap();
+    let second = a
+        .fetch_many_group_messages(
+            FetchManyGroupMessagesInput {
+                groups: next.groups,
+                limit: next.limit,
+            },
+            ALICE,
+        )
+        .unwrap();
+    assert_eq!(second.messages.len(), 1);
+    assert_eq!(second.messages[0].cursor, 2);
+    assert!(second.next.is_none());
+}
+
+#[tokio::test]
+async fn join_request_pages_ack_only_first_page_and_keep_group_positions() {
+    let (a, _t) = adapter();
+    for (identity, kp_ref) in [(ALICE, "a"), (BOB, "b")] {
+        seed_kp(&a, identity, kp_ref);
+        for gid in ["ga", "gb"] {
+            a.store_join_request(
+                StoreJoinRequestInput {
+                    gid: gid.into(),
+                    kp_ref: kp_ref.into(),
+                },
+                identity,
+            )
+            .unwrap();
+        }
+    }
+    let groups = || {
+        ["ga", "gb"]
+            .into_iter()
+            .map(|gid| FetchManyPendingJoinRequestsGroupInput {
+                gid: gid.into(),
+                cursor: None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let ack_at = a
+        .coordinator()
+        .fetch_pending_join_requests("ga", &[])
+        .unwrap()
+        .into_iter()
+        .find(|request| request.requester_stable_pubkey == ALICE)
+        .unwrap()
+        .created_at;
+    let first = a
+        .fetch_many_pending_join_requests(
+            FetchManyPendingJoinRequestsInput {
+                groups: groups(),
+                consumed: Some(vec![ConsumedJoinRequestWithGroupRef {
+                    gid: "ga".into(),
+                    pk: ALICE.into(),
+                    at: ack_at,
+                }]),
+                limit: Some(2),
+            },
+            ALICE,
+        )
+        .unwrap();
+    assert_eq!(first.requests.len(), 2);
+    assert_eq!(first.requests[0].pk, BOB);
+    let next = first.next.unwrap();
+    assert_eq!(next.groups.len(), 1);
+    assert_eq!(next.groups[0].gid, "gb");
+    let second = a
+        .fetch_many_pending_join_requests(
+            FetchManyPendingJoinRequestsInput {
+                groups: next.groups,
+                consumed: None,
+                limit: Some(next.limit),
+            },
+            ALICE,
+        )
+        .unwrap();
+    assert_eq!(second.requests.len(), 1);
+    assert_eq!(second.requests[0].pk, BOB);
+    assert!(second.next.is_none());
+}
+
+#[tokio::test]
+async fn message_snapshot_covers_groups_not_reached_by_first_page() {
+    let (a, _t) = adapter();
+    a.post_group_message(
+        PostGroupMessageInput {
+            gid: "ga".into(),
+            msg_64: base64_encode(&[1]),
+        },
+        ALICE,
+    )
+    .unwrap();
+    for byte in 1..=2 {
+        a.post_group_message(
+            PostGroupMessageInput {
+                gid: "gb".into(),
+                msg_64: base64_encode(&[byte]),
+            },
+            ALICE,
+        )
+        .unwrap();
+    }
+    let groups = || {
+        ["ga", "gb"]
+            .into_iter()
+            .map(|gid| FetchGroupMessagesInput {
+                gid: gid.into(),
+                ..Default::default()
+            })
+            .collect::<Vec<_>>()
+    };
+    let first = a
+        .fetch_many_group_messages(
+            FetchManyGroupMessagesInput {
+                groups: groups(),
+                limit: Some(1),
+            },
+            ALICE,
+        )
+        .unwrap();
+    let next = first.next.unwrap();
+    assert_eq!(next.groups.len(), 1);
+    assert_eq!(next.groups[0].gid, "gb");
+    assert!(next.groups[0].before.is_some());
+    a.post_group_message(
+        PostGroupMessageInput {
+            gid: "gb".into(),
+            msg_64: base64_encode(&[3]),
+        },
+        ALICE,
+    )
+    .unwrap();
+    let second = a
+        .fetch_many_group_messages(
+            FetchManyGroupMessagesInput {
+                groups: next.groups,
+                limit: Some(10),
+            },
+            ALICE,
+        )
+        .unwrap();
+    assert_eq!(second.messages.len(), 2);
+    assert!(second.messages.iter().all(|message| message.cursor <= 2));
+}
+
+#[tokio::test]
+async fn byte_budget_does_not_skip_an_oversized_record() {
+    let (a, _t) = adapter();
+    a.post_group_message(
+        PostGroupMessageInput {
+            gid: "small".into(),
+            msg_64: base64_encode(&[1]),
+        },
+        ALICE,
+    )
+    .unwrap();
+    let large = vec![7; 300 * 1024];
+    a.post_group_message(
+        PostGroupMessageInput {
+            gid: "large".into(),
+            msg_64: base64_encode(&large),
+        },
+        ALICE,
+    )
+    .unwrap();
+    let groups = || {
+        ["small", "large"]
+            .into_iter()
+            .map(|gid| FetchGroupMessagesInput {
+                gid: gid.into(),
+                ..Default::default()
+            })
+            .collect::<Vec<_>>()
+    };
+    let first = a
+        .fetch_many_group_messages(
+            FetchManyGroupMessagesInput {
+                groups: groups(),
+                limit: Some(10),
+            },
+            ALICE,
+        )
+        .unwrap();
+    assert_eq!(first.messages.len(), 1);
+    assert_eq!(first.messages[0].gid, "small");
+    let next = first.next.unwrap();
+    assert_eq!(next.groups[0].after, None);
+    let second = a
+        .fetch_many_group_messages(
+            FetchManyGroupMessagesInput {
+                groups: next.groups,
+                limit: next.limit,
+            },
+            ALICE,
+        )
+        .unwrap();
+    assert_eq!(second.messages.len(), 1);
+    assert_eq!(second.messages[0].gid, "large");
+    assert!(second.next.is_none());
+}
+
+#[tokio::test]
+async fn welcome_retries_are_idempotent_but_distinct_rows_have_unique_times() {
+    let (a, _t) = adapter();
+    let input = StoreWelcomeInput {
+        target_pk: ALICE.into(),
+        kp_ref: "kp".into(),
+        welcome_64: base64_encode(b"welcome"),
+        after: None,
+    };
+    let first = a.store_welcome(input.clone(), BOB).unwrap();
+    let retry = a.store_welcome(input, BOB).unwrap();
+    assert_eq!(retry.at, first.at);
+    let distinct = a
+        .store_welcome(
+            StoreWelcomeInput {
+                target_pk: ALICE.into(),
+                kp_ref: "kp".into(),
+                welcome_64: base64_encode(b"different"),
+                after: None,
+            },
+            BOB,
+        )
+        .unwrap();
+    assert!(distinct.at > first.at);
+}
+
+#[tokio::test]
+async fn duplicate_last_resort_ref_does_not_evict_existing_package() {
+    let (a, _t) = adapter();
+    let kp_64 = base64_encode(&hex::decode(include_fixture_hex("last_resort_bob")).unwrap());
+    let input = PublishKeyPackageInput {
+        kp_ref: "same".into(),
+        kp_64,
+    };
+    a.publish_key_package(input.clone(), BOB, Some(event(BOB)))
+        .await
+        .unwrap();
+    assert!(a
+        .publish_key_package(input, BOB, Some(event(BOB)))
+        .await
+        .is_err());
+    assert!(a.coordinator().get_key_package("same").unwrap().is_some());
+}
+
+#[tokio::test]
+async fn duplicate_groups_are_rejected() {
+    let (a, _t) = adapter();
+    let groups = vec![
+        FetchGroupMessagesInput {
+            gid: "g".into(),
+            ..Default::default()
+        },
+        FetchGroupMessagesInput {
+            gid: "g".into(),
+            ..Default::default()
+        },
+    ];
+    assert!(a
+        .fetch_many_group_messages(
+            FetchManyGroupMessagesInput {
+                groups,
+                limit: None
+            },
+            ALICE,
+        )
+        .is_err());
 }
 
 // ── helpers ─────────────────────────────────────────────────────────

@@ -86,7 +86,7 @@ struct FanoutResult {
 }
 
 /// Measure steady-state post+fan-out for one backend. Opens storage once,
-/// registers K live-tail subscribers, then times only the M post calls.
+/// registers K subscribers with empty backlogs, then times only the M post calls.
 async fn run_backend(backend: Backend, fanout: usize, messages: usize) -> FanoutResult {
     let coord = Coordinator::new(CoordinatorOptions {
         storage: Some(backend.build()),

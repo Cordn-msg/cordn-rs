@@ -65,6 +65,7 @@ fn consume_output_uses_camel_case_key_package() {
 fn list_output_uses_camel_case_key_packages() {
     let out = ListAvailableKeyPackagesOutput {
         key_packages: vec![],
+        next: None,
     };
     assert_keys(&serde_json::to_value(&out).unwrap(), &["keyPackages"]);
 }
