@@ -130,6 +130,29 @@ fn bounded_reads_preserve_group_order_and_upper_bounds() {
         let page = storage.list_group_messages_page("g", 0, 3, 1).unwrap();
         assert_eq!(page.len(), 1);
         assert_eq!(page[0].cursor, 1);
+        assert_eq!(
+            storage
+                .list_group_messages_page("g", 0, 4, 10)
+                .unwrap()
+                .len(),
+            3
+        );
+        assert_eq!(
+            storage
+                .list_group_messages_page("g", 0, 4, 2)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            storage
+                .list_group_messages_page("g", 1, 3, 10)
+                .unwrap()
+                .iter()
+                .map(|record| record.cursor)
+                .collect::<Vec<_>>(),
+            vec![2]
+        );
         assert!(storage.list_group_messages_page("g", 1, 3, 10).unwrap()[0].cursor == 2);
         assert!(storage
             .list_group_messages_page("g", 2, 3, 10)

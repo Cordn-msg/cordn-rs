@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use cordn_core::contracts::*;
 use cordn_core::{Coordinator, CoordinatorOptions, PublishKeyPackageInput as CorePublishInput};
-use cordn_server::adapter::{CoordinatorAdapter, MessageSink, Now};
+use cordn_server::adapter::{AdapterError, CoordinatorAdapter, MessageSink, Now};
 use cordn_server::config::AbuseProtectionConfig;
 
 const ALICE: &str = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef";
@@ -1039,6 +1039,79 @@ async fn duplicate_groups_are_rejected() {
             ALICE,
         )
         .is_err());
+}
+
+#[tokio::test]
+async fn decoded_payload_limits_are_exact() {
+    let (a, _t) = adapter();
+    let at_limit = base64_encode(&vec![7; 1024 * 1024]);
+    let over_limit = base64_encode(&vec![7; 1024 * 1024 + 1]);
+    assert!(a
+        .post_group_message(
+            PostGroupMessageInput {
+                gid: "payload-limit".into(),
+                msg_64: at_limit,
+            },
+            ALICE,
+        )
+        .is_ok());
+    assert!(matches!(
+        a.post_group_message(
+            PostGroupMessageInput {
+                gid: "payload-limit".into(),
+                msg_64: over_limit,
+            },
+            ALICE,
+        ),
+        Err(AdapterError::InvalidMessage)
+    ));
+
+    let over_key_package = base64_encode(&vec![7; 64 * 1024 + 1]);
+    assert!(matches!(
+        a.publish_key_package(
+            PublishKeyPackageInput {
+                kp_ref: "over".into(),
+                kp_64: over_key_package,
+            },
+            BOB,
+            Some(event(BOB)),
+        )
+        .await,
+        Err(AdapterError::InvalidKeyPackage)
+    ));
+    assert!(matches!(
+        a.store_welcome(
+            StoreWelcomeInput {
+                target_pk: ALICE.into(),
+                kp_ref: "over".into(),
+                welcome_64: base64_encode(&vec![7; 1024 * 1024 + 1]),
+                after: None,
+            },
+            BOB,
+        ),
+        Err(AdapterError::InvalidWelcome)
+    ));
+}
+
+#[test]
+fn join_request_acks_outside_requested_groups_are_rejected() {
+    let (a, _t) = adapter();
+    let result = a.fetch_many_pending_join_requests(
+        FetchManyPendingJoinRequestsInput {
+            groups: vec![FetchManyPendingJoinRequestsGroupInput {
+                gid: "guarded".into(),
+                ..Default::default()
+            }],
+            consumed: Some(vec![ConsumedJoinRequestWithGroupRef {
+                gid: "other-group".into(),
+                pk: "pk".into(),
+                at: 1,
+            }]),
+            limit: Some(2),
+        },
+        ALICE,
+    );
+    assert!(result.is_err());
 }
 
 // ── helpers ─────────────────────────────────────────────────────────

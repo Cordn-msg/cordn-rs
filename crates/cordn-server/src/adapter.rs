@@ -225,6 +225,9 @@ impl CoordinatorAdapter {
 
         let key_package_bytes =
             b64_decode(&input.kp_64).map_err(|_| AdapterError::InvalidKeyPackage)?;
+        if key_package_bytes.len() > MAX_KEY_PACKAGE_BYTES {
+            return Err(AdapterError::InvalidKeyPackage);
+        }
         let parsed =
             parse_key_package(&key_package_bytes).map_err(|_| AdapterError::InvalidKeyPackage)?;
 
@@ -458,6 +461,9 @@ impl CoordinatorAdapter {
         self.charge_inbound_bytes("welcome_store", input.welcome_64.len())?;
         let welcome_bytes =
             b64_decode(&input.welcome_64).map_err(|_| AdapterError::InvalidWelcome)?;
+        if welcome_bytes.len() > MAX_MLS_PAYLOAD_BYTES {
+            return Err(AdapterError::InvalidWelcome);
+        }
         let record = self.coordinator.store_welcome(CoreStoreWelcomeInput {
             target_stable_pubkey: input.target_pk,
             key_package_reference: input.kp_ref,
@@ -524,6 +530,19 @@ impl CoordinatorAdapter {
             require_identifier(&group.gid, "gid")?;
         }
         let group_ids: Vec<String> = input.groups.iter().map(|g| g.gid.clone()).collect();
+        let requested: std::collections::HashSet<_> =
+            group_ids.iter().map(String::as_str).collect();
+        if input
+            .consumed
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .any(|ack| !requested.contains(ack.gid.as_str()))
+        {
+            return Err(AdapterError::InvalidInput(
+                "Consumed join request belongs to an unrequested group".into(),
+            ));
+        }
         let consumed: Vec<cordn_core::ConsumedJoinRequestWithGroupRef> = input
             .consumed
             .as_deref()
@@ -633,6 +652,9 @@ impl CoordinatorAdapter {
         require_base64_len(&input.msg_64, MAX_MLS_PAYLOAD_BYTES, "msg_64")?;
         self.charge_inbound_bytes("msg_post", input.msg_64.len())?;
         let opaque = b64_decode(&input.msg_64).map_err(|_| AdapterError::InvalidMessage)?;
+        if opaque.len() > MAX_MLS_PAYLOAD_BYTES {
+            return Err(AdapterError::InvalidMessage);
+        }
         let record = self.coordinator.post_group_message(CorePostInput {
             group_id: input.gid,
             opaque_message: opaque,

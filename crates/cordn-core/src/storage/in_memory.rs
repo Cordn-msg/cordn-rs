@@ -572,12 +572,23 @@ impl CoordinatorStorage for InMemoryCoordinatorStorage {
         limit: usize,
     ) -> Result<Vec<GroupMessageRecord>, StorageError> {
         let inner = self.inner.lock().unwrap();
-        Ok(inner
-            .groups
-            .get(group_id)
-            .into_iter()
-            .flat_map(|log| &log.messages)
-            .filter(|m| m.cursor > after_cursor && m.cursor < before_cursor)
+        let Some(log) = inner.groups.get(group_id) else {
+            return Ok(Vec::new());
+        };
+        // In-memory cursors are contiguous from 1, so the vector index is
+        // cursor - 1 and the requested cursor window is a direct slice.
+        let len = log.messages.len();
+        let start = usize::try_from(after_cursor.max(0))
+            .unwrap_or(usize::MAX)
+            .min(len);
+        let end = usize::try_from(before_cursor.saturating_sub(1).max(0))
+            .unwrap_or(usize::MAX)
+            .min(len);
+        Ok(log
+            .messages
+            .get(start..end)
+            .unwrap_or_default()
+            .iter()
             .take(limit)
             .cloned()
             .collect())
