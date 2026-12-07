@@ -56,10 +56,7 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
-      - uses: android-actions/setup-android@v3
-        with:
-          # `tools` was removed from Google's SDK repository; only install platform-tools.
-          packages: platform-tools
+      - uses: android-actions/setup-android@v4
       - run: sdkmanager "platforms;android-36" "ndk;27.3.13750724"
       - uses: dtolnay/rust-toolchain@stable
         with:
