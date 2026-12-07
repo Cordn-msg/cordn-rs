@@ -100,6 +100,7 @@ pub async fn start(cfg: ServerConfig) -> Result<RunningServer> {
         storage: Some(storage),
         now: Some(now.clone()),
         cleanup_interval_ms: Some(DEFAULT_CLEANUP_INTERVAL_MS),
+        max_buffered_live_bytes: None,
         max_age_ms: Some(cfg.max_age_ms),
     });
     let adapter = Arc::new(CoordinatorAdapter::new(

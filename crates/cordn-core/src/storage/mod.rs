@@ -5,8 +5,8 @@ use std::collections::HashMap;
 
 use crate::types::{
     ConsumedJoinRequestRef, ConsumedJoinRequestWithGroupRef, ConsumedWelcomeRef,
-    FetchGroupMessagesInput, GroupMessageRecord, JoinRequestRecord, PublishedKeyPackageRecord,
-    WelcomeQueueRecord,
+    FetchGroupMessagesInput, GroupMessageRecord, GroupRoutingRecord, JoinRequestRecord,
+    PublishedKeyPackageMetadata, PublishedKeyPackageRecord, WelcomeQueueRecord,
 };
 
 pub mod in_memory;
@@ -81,7 +81,20 @@ pub trait CoordinatorStorage: Send + Sync {
         stable_pubkey: &str,
     ) -> Result<Vec<PublishedKeyPackageRecord>, StorageError>;
 
-    fn list_all_key_packages(&self) -> Result<Vec<PublishedKeyPackageRecord>, StorageError>;
+    fn list_all_key_packages(
+        &self,
+        stable_pubkeys: Option<&[String]>,
+    ) -> Result<Vec<PublishedKeyPackageMetadata>, StorageError>;
+
+    fn list_key_packages_page(
+        &self,
+        after_sequence: i64,
+        before_sequence: i64,
+        stable_pubkeys: Option<&[String]>,
+        limit: usize,
+    ) -> Result<Vec<PublishedKeyPackageMetadata>, StorageError>;
+
+    fn get_last_key_package_sequence(&self) -> Result<i64, StorageError>;
 
     fn get_key_package(
         &self,
@@ -114,6 +127,22 @@ pub trait CoordinatorStorage: Send + Sync {
         consumed: &[ConsumedWelcomeRef],
     ) -> Result<Vec<WelcomeQueueRecord>, StorageError>;
 
+    fn consume_pending_welcomes(
+        &self,
+        target_stable_pubkey: &str,
+        consumed: &[ConsumedWelcomeRef],
+    ) -> Result<(), StorageError>;
+
+    fn list_pending_welcomes_page(
+        &self,
+        target_stable_pubkey: &str,
+        after_sequence: i64,
+        before_sequence: i64,
+        limit: usize,
+    ) -> Result<Vec<WelcomeQueueRecord>, StorageError>;
+
+    fn get_last_welcome_sequence(&self, target_stable_pubkey: &str) -> Result<i64, StorageError>;
+
     /// Delete welcomes with `created_at < max_age_threshold`. Pass `<= 0` to
     /// delete nothing (retention disabled). Returns the count deleted.
     fn delete_expired_welcomes(&self, max_age_threshold: i64) -> Result<usize, StorageError>;
@@ -132,6 +161,22 @@ pub trait CoordinatorStorage: Send + Sync {
         group_id: &str,
         consumed: &[ConsumedJoinRequestRef],
     ) -> Result<Vec<JoinRequestRecord>, StorageError>;
+
+    fn consume_pending_join_requests(
+        &self,
+        group_id: &str,
+        consumed: &[ConsumedJoinRequestRef],
+    ) -> Result<(), StorageError>;
+
+    fn list_pending_join_requests_page(
+        &self,
+        group_id: &str,
+        after_sequence: i64,
+        before_sequence: i64,
+        limit: usize,
+    ) -> Result<Vec<JoinRequestRecord>, StorageError>;
+
+    fn get_last_join_request_sequence(&self, group_id: &str) -> Result<i64, StorageError>;
 
     /// Fetch pending join requests for multiple groups. Same read/consumed
     /// semantics as [`Self::fetch_pending_join_requests`], but consumed items
@@ -170,4 +215,15 @@ pub trait CoordinatorStorage: Send + Sync {
         &self,
         groups: &[FetchGroupMessagesInput],
     ) -> Result<Vec<GroupMessageRecord>, StorageError>;
+
+    fn list_group_messages_page(
+        &self,
+        group_id: &str,
+        after_cursor: i64,
+        before_cursor: i64,
+        limit: usize,
+    ) -> Result<Vec<GroupMessageRecord>, StorageError>;
+
+    fn get_group_routing(&self, group_id: &str)
+        -> Result<Option<GroupRoutingRecord>, StorageError>;
 }

@@ -7,7 +7,6 @@
 use rmcp::{
     handler::server::wrapper::Parameters,
     model::{CallToolResult, ErrorData, Implementation, ServerCapabilities},
-    schemars,
     service::{RequestContext, RoleServer},
     tool, tool_handler, tool_router, ServerHandler,
 };
@@ -19,8 +18,8 @@ use contextvm_sdk::transport::server::{ClientPubkey, InboundEvent};
 
 use cordn_core::contracts::{
     ConsumeKeyPackageInput, FetchManyGroupMessagesInput, FetchManyPendingJoinRequestsInput,
-    FetchPendingWelcomesInput, NostrEvent, PostGroupMessageInput, PublishKeyPackageInput,
-    RemoveKeyPackagesInput, StoreJoinRequestInput, StoreWelcomeInput,
+    FetchPendingWelcomesInput, ListAvailableKeyPackagesInput, NostrEvent, PostGroupMessageInput,
+    PublishKeyPackageInput, RemoveKeyPackagesInput, StoreJoinRequestInput, StoreWelcomeInput,
     SubscribeManyGroupMessagesInput,
 };
 
@@ -37,9 +36,6 @@ impl CordnServer {
         Self { adapter }
     }
 }
-
-#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
-struct EmptyInput {}
 
 /// Adapts the rmcp `OpenStreamWriter` to the adapter's [`MessageSink`] trait.
 struct StreamWriter(OpenStreamWriter);
@@ -118,17 +114,17 @@ impl CordnServer {
     }
 
     #[tool(
-        description = "List currently available published MLS key packages discoverable on the coordinator."
+        description = "List available MLS key packages. Pass search with hex pubkeys or npubs to return only those identities, and limit for a bounded page followed by next until absent; omitting limit returns the legacy complete list."
     )]
     async fn kp_list(
         &self,
-        Parameters(_): Parameters<EmptyInput>,
+        Parameters(input): Parameters<ListAvailableKeyPackagesInput>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         let pubkey = client_pubkey(&ctx)?;
         let out = self
             .adapter
-            .list_available_key_packages(&pubkey)
+            .list_available_key_packages(input, &pubkey)
             .map_err(adapter_error)?;
         Ok(structured(out))
     }
@@ -165,7 +161,9 @@ impl CordnServer {
         Ok(structured(out))
     }
 
-    #[tool(description = "Fetch pending welcomes queued for the injected caller identity.")]
+    #[tool(
+        description = "Fetch pending welcomes for the caller after retiring consumed refs. Pass limit for a bounded page and follow next until absent; omitting limit returns the legacy complete queue."
+    )]
     async fn welcome_take(
         &self,
         Parameters(input): Parameters<FetchPendingWelcomesInput>,
@@ -207,7 +205,9 @@ impl CordnServer {
         Ok(structured(out))
     }
 
-    #[tool(description = "Fetch pending join requests for multiple groups in a single call.")]
+    #[tool(
+        description = "Fetch pending join requests after retiring consumed refs. Pass limit for a bounded multi-group page with independent group cursors; omitting limit returns the legacy complete result."
+    )]
     async fn join_request_take_many(
         &self,
         Parameters(input): Parameters<FetchManyPendingJoinRequestsInput>,
@@ -236,7 +236,7 @@ impl CordnServer {
     }
 
     #[tool(
-        description = "Fetch queued MLS opaque group messages for multiple groups with independent optional cursors."
+        description = "Fetch queued MLS group messages with independent cursors. Pass limit for a bounded multi-group page and follow next until absent; omitting limit returns the legacy complete result."
     )]
     async fn msg_fetch_many(
         &self,

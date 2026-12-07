@@ -15,7 +15,17 @@ use serde_json::Value;
 /// `publication_event` is the signed Nostr publication payload, kept as opaque
 /// JSON and returned verbatim on consume.
 #[derive(Debug, Clone, PartialEq)]
+pub struct PublishedKeyPackageMetadata {
+    pub sequence: Option<i64>,
+    pub stable_pubkey: String,
+    pub key_package_ref: String,
+    pub is_last_resort: bool,
+    pub published_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct PublishedKeyPackageRecord {
+    pub sequence: Option<i64>,
     pub stable_pubkey: String,
     /// Raw opaque MLS key-package bytes (stored verbatim).
     pub key_package_bytes: Vec<u8>,
@@ -29,6 +39,7 @@ pub struct PublishedKeyPackageRecord {
 /// A queued MLS welcome awaiting delivery to its target identity.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WelcomeQueueRecord {
+    pub sequence: Option<i64>,
     pub target_stable_pubkey: String,
     pub key_package_reference: String,
     /// Raw opaque MLS welcome bytes (stored verbatim).
@@ -51,6 +62,7 @@ pub struct ConsumedWelcomeRef {
 /// A pending join request awaiting admin handling.
 #[derive(Debug, Clone, PartialEq)]
 pub struct JoinRequestRecord {
+    pub sequence: Option<i64>,
     pub group_id: String,
     pub requester_stable_pubkey: String,
     pub key_package_ref: String,
@@ -74,6 +86,12 @@ pub struct ConsumedJoinRequestWithGroupRef {
     pub group_id: String,
     pub requester_stable_pubkey: String,
     pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupRoutingRecord {
+    pub group_id: String,
+    pub last_message_cursor: i64,
 }
 
 /// One opaque MLS group message in a per-group ordered log. Delivery is

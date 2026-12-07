@@ -36,6 +36,7 @@ pub struct KeyPackageQuotaConfig {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AbuseProtectionConfig {
     pub rate_limit: RateLimitConfig,
+    pub inbound_byte_rate: RateLimitConfig,
     pub key_package_quota: KeyPackageQuotaConfig,
     pub log_rejections: bool,
 }
@@ -75,6 +76,12 @@ impl Default for ServerConfig {
                     refill_per_minute: 500,
                     burst: 160,
                     idle_ttl_ms: 3_600_000,
+                },
+                inbound_byte_rate: RateLimitConfig {
+                    enabled: true,
+                    refill_per_minute: 32 * 1024 * 1024,
+                    burst: 8 * 1024 * 1024,
+                    idle_ttl_ms: 0,
                 },
                 key_package_quota: KeyPackageQuotaConfig {
                     max_per_identity: 50,
@@ -258,8 +265,15 @@ pub fn read_server_config(
             1,
         )? as usize,
     };
+    let inbound_byte_rate = RateLimitConfig {
+        enabled: opt_bool(env, "CORDN_INBOUND_BYTE_LIMIT_ENABLED")?.unwrap_or(true),
+        refill_per_minute: pos_int(env, "CORDN_MAX_INBOUND_BYTES_PER_MINUTE", 32 * 1024 * 1024)?,
+        burst: pos_int(env, "CORDN_MAX_INBOUND_BYTES_BURST", 8 * 1024 * 1024)?,
+        idle_ttl_ms: 0,
+    };
     let abuse_protection = AbuseProtectionConfig {
         rate_limit,
+        inbound_byte_rate,
         key_package_quota,
         log_rejections: opt_bool(env, "CORDN_LOG_ABUSE_REJECTIONS")?.unwrap_or(true),
     };
@@ -307,6 +321,11 @@ mod tests {
         assert_eq!(c.abuse_protection.rate_limit.refill_per_minute, 500);
         assert_eq!(c.abuse_protection.rate_limit.burst, 160);
         assert_eq!(c.abuse_protection.rate_limit.idle_ttl_ms, 3_600_000);
+        assert_eq!(
+            c.abuse_protection.inbound_byte_rate.refill_per_minute,
+            32 * 1024 * 1024
+        );
+        assert_eq!(c.abuse_protection.inbound_byte_rate.burst, 8 * 1024 * 1024);
         assert_eq!(c.abuse_protection.key_package_quota.max_per_identity, 50);
         assert_eq!(c.max_age_ms, 30 * 86_400_000);
     }
@@ -320,6 +339,8 @@ mod tests {
             ("CORDN_SQLITE_SYNCHRONOUS", "full"),
             ("CORDN_RATE_LIMIT_ENABLED", "false"),
             ("CORDN_MAX_KEY_PACKAGES_PER_IDENTITY", "7"),
+            ("CORDN_MAX_INBOUND_BYTES_PER_MINUTE", "1024"),
+            ("CORDN_MAX_INBOUND_BYTES_BURST", "512"),
             ("CORDN_MAX_AGE_DAYS", "1"),
             ("CORDN_ANNOUNCED", "1"),
         ]))
@@ -328,6 +349,8 @@ mod tests {
         assert_eq!(c.storage.backend, StorageBackend::Sqlite);
         assert_eq!(c.storage.sqlite_path.as_deref(), Some("/tmp/x.sqlite"));
         assert_eq!(c.storage.sqlite_synchronous, Synchronous::Full);
+        assert_eq!(c.abuse_protection.inbound_byte_rate.refill_per_minute, 1024);
+        assert_eq!(c.abuse_protection.inbound_byte_rate.burst, 512);
         assert!(!c.abuse_protection.rate_limit.enabled);
         assert_eq!(c.abuse_protection.key_package_quota.max_per_identity, 7);
         assert_eq!(c.max_age_ms, 86_400_000);

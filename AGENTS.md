@@ -39,7 +39,7 @@ Primary implementation areas (target layout):
 - `references/cordn/scripts/gen_key_packages.test.ts` — regenerates the
   `ts-mls` parser fixtures into `crates/cordn-core/tests/fixtures/`
 
-The TypeScript coordinator under `references/cordn/` (currently `0.5.1`) is the
+The TypeScript coordinator under `references/cordn/` (currently `0.6.2`) is the
 **parity source of truth**. Behavior, wire shapes, the SQLite schema, and the
 test coverage are all ported from it. `references/` trees are read-only.
 
@@ -298,7 +298,7 @@ These invariants come from the TS `AGENTS.md` and are load-bearing.
   independent per-group cursors.
 - `subscribe_group_messages({ group_id, after_cursor })` (a coordinator-core
   method, **not** a wire tool — the single-group subscribe was dropped from
-  the wire in cordn 0.5) is live-tail only; it does not replay backlog.
+  the wire in cordn 0.5) delegates to the multi-group backlog+live path.
 - `subscribe_many_group_messages` is the only subscription wire tool (cordn
   0.5 dropped the single-group `msg_sub`). It must remain
   backwards-compatible with the single-group subscription stream shape while
@@ -312,14 +312,21 @@ These invariants come from the TS `AGENTS.md` and are load-bearing.
 - **Pub/sub asymmetry (faithful to TS):** only
   `subscribe_many_group_messages` is exposed on the wire (cordn 0.5 dropped
   the single-group `msg_sub`). The coordinator-core
-  `subscribe_group_messages` still exists as a live-tail-only primitive used
-  internally (and by the TS CLI), but the adapter no longer wraps it: it does
-  not replay backlog. `subscribe_many_group_messages` merges backlog+live
+  `subscribe_group_messages` still exists internally but simply delegates to
+  `subscribe_many_group_messages`. The multi-group method merges backlog+live
   into one stream with per-group cursor dedup, buffering any live messages
   that arrive during the backlog fetch and flushing them after the backlog so
-  order is always backlog-then-live. The multi-group path fills the
-  `mpsc::UnboundedReceiver` (via `GroupMessageSubscription::recv`) during
-  setup.
+  order is always backlog-then-live. The multi-group path fills a bounded
+  `mpsc::Receiver` from a background replay task. Replay uses bounded storage
+  batches; unread
+  replay/live bytes are capped at 32 MiB, after which the subscription aborts
+  and unregisters so the client can reconnect from its last cursor.
+
+- The four bounded read tools accept an opt-in `limit` and return a complete
+  `next` continuation. Continuations retain the first page's high-water
+  snapshot and deletion-safe insertion-sequence cursors. Omitting `limit`
+  preserves the legacy unbounded response. `kp_list.search` canonicalizes
+  exact hex/npub identities before filtering and pagination.
 
 ## Storage / DB parity (the drop-in contract)
 

@@ -53,21 +53,24 @@ impl TokenBucketRateLimiter {
     /// epoch, supplied by the caller so tests (and the coordinator clock) stay
     /// deterministic.
     pub fn check(&self, key: &str, now: i64) -> bool {
+        self.check_cost(key, now, 1.0)
+    }
+
+    /// Charge an arbitrary cost against the bucket (requests or bytes).
+    pub fn check_cost(&self, key: &str, now: i64, cost: f64) -> bool {
         if !self.enabled {
             return true;
         }
+        if cost <= 0.0 || cost > self.burst {
+            return false;
+        }
 
         let mut buckets = self.buckets.lock().unwrap();
-        self.evict_idle_buckets(&mut buckets, now);
-
         let Some(bucket) = buckets.get_mut(key) else {
-            if self.burst < 1.0 {
-                return false;
-            }
             buckets.insert(
                 key.to_owned(),
                 TokenBucketState {
-                    tokens: self.burst - 1.0,
+                    tokens: self.burst - cost,
                     last_refill_at: now,
                     last_seen_at: now,
                 },
@@ -82,19 +85,22 @@ impl TokenBucketRateLimiter {
         bucket.last_refill_at = now;
         bucket.last_seen_at = now;
 
-        if available < 1.0 {
+        if available < cost {
             bucket.tokens = available;
             return false;
         }
 
-        bucket.tokens = available - 1.0;
+        bucket.tokens = available - cost;
         true
     }
 
-    fn evict_idle_buckets(&self, buckets: &mut HashMap<String, TokenBucketState>, now: i64) {
-        if self.idle_ttl_ms <= 0.0 || buckets.is_empty() {
+    /// Drop idle buckets. Called by the server's periodic sweeper rather than
+    /// on every request, avoiding an O(identities) scan on the hot path.
+    pub fn sweep(&self, now: i64) {
+        if self.idle_ttl_ms <= 0.0 {
             return;
         }
+        let mut buckets = self.buckets.lock().unwrap();
         buckets.retain(|_, bucket| ((now - bucket.last_seen_at) as f64) < self.idle_ttl_ms);
     }
 }
@@ -161,6 +167,7 @@ mod tests {
         assert!(rl.check("alice", 0));
         // After idle_ttl, the bucket is gone — a fresh bucket is created,
         // granting a new token.
+        rl.sweep(1_500);
         assert!(rl.check("alice", 1_500));
     }
 

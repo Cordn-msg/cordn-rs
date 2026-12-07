@@ -86,11 +86,33 @@ pub struct AvailableKeyPackage {
     pub at: i64,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ListAvailableKeyPackagesInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct ListAvailableKeyPackagesNext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search: Option<Vec<String>>,
+    pub cursor: String,
+    pub limit: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct ListAvailableKeyPackagesOutput {
     #[serde(rename = "keyPackages")]
     pub key_packages: Vec<AvailableKeyPackage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<ListAvailableKeyPackagesNext>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,17 +146,30 @@ pub struct ConsumedWelcomeRef {
     pub at: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct FetchPendingWelcomesInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consumed: Option<Vec<ConsumedWelcomeRef>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct FetchPendingWelcomesNext {
+    pub cursor: String,
+    pub limit: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct FetchPendingWelcomesOutput {
     pub welcomes: Vec<PendingWelcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<FetchPendingWelcomesNext>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,10 +218,12 @@ pub struct ConsumedJoinRequestRef {
     pub at: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct FetchManyPendingJoinRequestsGroupInput {
     pub gid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -197,12 +234,14 @@ pub struct ConsumedJoinRequestWithGroupRef {
     pub gid: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct FetchManyPendingJoinRequestsInput {
     pub groups: Vec<FetchManyPendingJoinRequestsGroupInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consumed: Option<Vec<ConsumedJoinRequestWithGroupRef>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -216,8 +255,17 @@ pub struct JoinRequestWithGroup {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct FetchManyPendingJoinRequestsNext {
+    pub groups: Vec<FetchManyPendingJoinRequestsGroupInput>,
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct FetchManyPendingJoinRequestsOutput {
     pub requests: Vec<JoinRequestWithGroup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<FetchManyPendingJoinRequestsNext>,
 }
 
 // ── group messages ──────────────────────────────────────────────────
@@ -237,12 +285,14 @@ pub struct PostGroupMessageOutput {
     pub at: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct FetchGroupMessagesInput {
     pub gid: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -260,10 +310,20 @@ pub struct FetchGroupMessagesOutput {
     pub messages: Vec<GroupMessage>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct FetchManyGroupMessagesInput {
     pub groups: Vec<FetchGroupMessagesInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct FetchManyGroupMessagesOutput {
+    pub messages: Vec<GroupMessage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<FetchManyGroupMessagesInput>,
 }
 
 // ── subscriptions ───────────────────────────────────────────────────

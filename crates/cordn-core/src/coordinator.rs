@@ -8,6 +8,7 @@
 //! MLS-free; see `AGENTS.md`.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -20,8 +21,8 @@ use crate::storage::{
 };
 use crate::types::{
     ConsumedJoinRequestRef, ConsumedJoinRequestWithGroupRef, ConsumedWelcomeRef,
-    FetchGroupMessagesInput, GroupMessageRecord, JoinRequestRecord, PublishedKeyPackageRecord,
-    WelcomeQueueRecord,
+    FetchGroupMessagesInput, GroupMessageRecord, GroupRoutingRecord, JoinRequestRecord,
+    PublishedKeyPackageMetadata, PublishedKeyPackageRecord, WelcomeQueueRecord,
 };
 
 /// Default cleanup interval: 6 hours. Set `cleanup_interval_ms` to `0` to
@@ -30,6 +31,9 @@ pub const DEFAULT_CLEANUP_INTERVAL_MS: i64 = 21_600_000;
 /// Default max age for welcome/join-request records: 30 days. `0` or negative
 /// disables age-based cleanup (keep forever).
 pub const DEFAULT_MAX_AGE_MS: i64 = 2_592_000_000;
+pub const DEFAULT_MAX_BUFFERED_LIVE_BYTES: usize = 32 * 1024 * 1024;
+const REPLAY_BATCH_SIZE: usize = 32;
+const SUBSCRIPTION_QUEUE_CAPACITY: usize = 256;
 
 /// Clock injected for deterministic timestamps and cursor allocation.
 pub type Now = Arc<dyn Fn() -> i64 + Send + Sync>;
@@ -40,6 +44,8 @@ pub struct CoordinatorOptions {
     pub now: Option<Now>,
     /// Interval in ms between cleanup runs. `0` disables. Defaults to 6h.
     pub cleanup_interval_ms: Option<i64>,
+    /// Maximum unread replay/live bytes per subscription. Defaults to 32 MiB.
+    pub max_buffered_live_bytes: Option<usize>,
     /// Max age in ms for welcome and join request records. `0`/negative keeps
     /// forever. Defaults to 30 days.
     pub max_age_ms: Option<i64>,
@@ -76,35 +82,38 @@ pub struct PostGroupMessageInput {
     pub opaque_message: Vec<u8>,
 }
 
-/// One live group-message subscription. Holds the receiving end of an
-/// unbounded channel plus an unsubscribe guard.
-///
-/// Single-group [`Coordinator::subscribe_group_messages`] is **live-tail only**:
-/// it does not replay backlog (the adapter fetches backlog separately and
-/// dedups by cursor). Multi-group [`Coordinator::subscribe_many_group_messages`]
-/// merges backlog+live into this one stream with per-group cursor dedup.
+/// One backlog+live group-message subscription with an unsubscribe guard.
 pub struct GroupMessageSubscription {
-    receiver: mpsc::UnboundedReceiver<Arc<GroupMessageRecord>>,
+    receiver: mpsc::Receiver<Arc<GroupMessageRecord>>,
     coordinator: Weak<Coordinator>,
     subscriber_id: u64,
     group_ids: Vec<String>,
+    unread_bytes: Arc<AtomicUsize>,
+    aborted: Arc<AtomicBool>,
     unsubscribed: bool,
 }
 
 impl GroupMessageSubscription {
-    /// Receive the next message. Returns `None` when the channel is closed
-    /// (after [`Self::unsubscribe`] or when buffered messages have drained).
+    /// Receive the next message. Returns `None` after the channel closes.
     pub async fn recv(&mut self) -> Option<Arc<GroupMessageRecord>> {
-        self.receiver.recv().await
+        let record = self.receiver.recv().await;
+        if let Some(record) = &record {
+            self.unread_bytes
+                .fetch_sub(record.opaque_message.len(), Ordering::AcqRel);
+        }
+        record
     }
 
-    /// Unsubscribe and close the stream. Idempotent. After this, `recv`
-    /// drains any buffered messages then returns `None`.
+    pub fn is_aborted(&self) -> bool {
+        self.aborted.load(Ordering::Acquire)
+    }
+
     pub fn unsubscribe(&mut self) {
         if self.unsubscribed {
             return;
         }
         self.unsubscribed = true;
+        self.receiver.close();
         if let Some(coord) = self.coordinator.upgrade() {
             coord.remove_subscriber(self.subscriber_id, &self.group_ids);
         }
@@ -117,63 +126,71 @@ impl Drop for GroupMessageSubscription {
     }
 }
 
-/// Subscriber state held under the coordinator lock.
 struct Subscriber {
-    sender: mpsc::UnboundedSender<Arc<GroupMessageRecord>>,
-    /// When true, apply per-group cursor dedup (multi-group subs). Single-group
-    /// subs set this false and send every live message directly.
-    dedup: bool,
+    sender: mpsc::Sender<Arc<GroupMessageRecord>>,
     cursors_by_group: HashMap<String, i64>,
-    /// While true, live fan-out is buffered instead of emitted, so backlog
-    /// replay (which happens during setup) goes to the channel first.
     buffering: bool,
     buffer: Vec<Arc<GroupMessageRecord>>,
+    unread_bytes: Arc<AtomicUsize>,
+    aborted: Arc<AtomicBool>,
+    abort_notify: Arc<tokio::sync::Notify>,
+    max_bytes: usize,
 }
 
 impl Subscriber {
-    fn emit_if_new(&mut self, record: Arc<GroupMessageRecord>) {
-        if !self.dedup {
-            let _ = self.sender.send(record);
-            return;
-        }
+    fn claim(&mut self, record: &GroupMessageRecord) -> bool {
         let last = self
             .cursors_by_group
             .get(&record.group_id)
             .copied()
             .unwrap_or(0);
-        if record.cursor > last {
-            self.cursors_by_group
-                .insert(record.group_id.clone(), record.cursor);
-            let _ = self.sender.send(record);
+        if record.cursor <= last {
+            return false;
         }
+        self.cursors_by_group
+            .insert(record.group_id.clone(), record.cursor);
+        true
     }
 
-    /// Called from live fan-out (`post_group_message`). Buffers while the
-    /// multi-group setup is replaying backlog, otherwise emits.
-    fn push(&mut self, record: Arc<GroupMessageRecord>) {
+    fn abort(&mut self) {
+        self.aborted.store(true, Ordering::Release);
+        let buffered_bytes: usize = self
+            .buffer
+            .iter()
+            .map(|record| record.opaque_message.len())
+            .sum();
+        self.buffer.clear();
+        if buffered_bytes > 0 {
+            self.unread_bytes
+                .fetch_sub(buffered_bytes, Ordering::AcqRel);
+        }
+        self.abort_notify.notify_waiters();
+    }
+
+    /// Live fan-out is synchronous, so a full bounded queue fails the
+    /// subscription rather than blocking message publication.
+    fn push(&mut self, record: Arc<GroupMessageRecord>) -> bool {
+        if self.aborted.load(Ordering::Acquire) {
+            return false;
+        }
+        if !self.buffering && !self.claim(&record) {
+            return true;
+        }
+        let bytes = record.opaque_message.len();
+        let previous = self.unread_bytes.fetch_add(bytes, Ordering::AcqRel);
+        if previous + bytes > self.max_bytes {
+            self.abort();
+            return false;
+        }
         if self.buffering {
             self.buffer.push(record);
-        } else {
-            self.emit_if_new(record);
+            return true;
         }
-    }
-
-    /// Replay backlog straight to the channel with dedup, regardless of
-    /// buffering mode (the buffer only holds live fan-out).
-    fn replay_backlog(&mut self, records: Vec<GroupMessageRecord>) {
-        for record in records {
-            self.emit_if_new(Arc::new(record));
+        if self.sender.try_send(record).is_err() {
+            self.abort();
+            return false;
         }
-    }
-
-    /// End the buffering phase: emit any live records that arrived during
-    /// backlog fetch, then switch to direct live delivery.
-    fn finish_buffering(&mut self) {
-        self.buffering = false;
-        let buffered = std::mem::take(&mut self.buffer);
-        for record in buffered {
-            self.emit_if_new(record);
-        }
+        true
     }
 }
 
@@ -201,6 +218,8 @@ pub struct Coordinator {
     storage: Arc<dyn CoordinatorStorage>,
     now: Now,
     inner: Mutex<SubscriberRegistry>,
+    max_buffered_live_bytes: usize,
+    replay_handles: Mutex<HashMap<u64, JoinHandle<()>>>,
     cleanup_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -218,6 +237,10 @@ impl Coordinator {
             storage,
             now,
             inner: Mutex::new(SubscriberRegistry::new()),
+            max_buffered_live_bytes: options
+                .max_buffered_live_bytes
+                .unwrap_or(DEFAULT_MAX_BUFFERED_LIVE_BYTES),
+            replay_handles: Mutex::new(HashMap::new()),
             cleanup_handle: Mutex::new(None),
         });
 
@@ -256,6 +279,16 @@ impl Coordinator {
         if let Some(handle) = self.cleanup_handle.lock().unwrap().take() {
             handle.abort();
         }
+        for (_, handle) in self.replay_handles.lock().unwrap().drain() {
+            handle.abort();
+        }
+        let mut reg = self.inner.lock().unwrap();
+        for subscriber in reg.subscribers.values() {
+            subscriber.abort_notify.notify_waiters();
+        }
+        reg.subscribers.clear();
+        reg.group_subscribers.clear();
+        reg.refcounts.clear();
     }
 
     // ── key packages ────────────────────────────────────────────────
@@ -265,6 +298,7 @@ impl Coordinator {
         input: PublishKeyPackageInput,
     ) -> Result<PublishedKeyPackageRecord, StorageError> {
         let record = PublishedKeyPackageRecord {
+            sequence: None,
             stable_pubkey: input.stable_pubkey,
             key_package_bytes: input.key_package_bytes,
             key_package_ref: input.key_package_ref,
@@ -282,8 +316,26 @@ impl Coordinator {
         self.storage.list_key_packages_for_identity(stable_pubkey)
     }
 
-    pub fn list_all_key_packages(&self) -> Result<Vec<PublishedKeyPackageRecord>, StorageError> {
-        self.storage.list_all_key_packages()
+    pub fn list_all_key_packages(
+        &self,
+        stable_pubkeys: Option<&[String]>,
+    ) -> Result<Vec<PublishedKeyPackageMetadata>, StorageError> {
+        self.storage.list_all_key_packages(stable_pubkeys)
+    }
+
+    pub fn list_key_packages_page(
+        &self,
+        after_sequence: i64,
+        before_sequence: i64,
+        stable_pubkeys: Option<&[String]>,
+        limit: usize,
+    ) -> Result<Vec<PublishedKeyPackageMetadata>, StorageError> {
+        self.storage
+            .list_key_packages_page(after_sequence, before_sequence, stable_pubkeys, limit)
+    }
+
+    pub fn get_last_key_package_sequence(&self) -> Result<i64, StorageError> {
+        self.storage.get_last_key_package_sequence()
     }
 
     pub fn get_key_package(
@@ -313,11 +365,26 @@ impl Coordinator {
         &self,
         input: StoreWelcomeInput,
     ) -> Result<WelcomeQueueRecord, StorageError> {
+        let pending = self
+            .storage
+            .fetch_pending_welcomes(&input.target_stable_pubkey, &[])?;
+        if let Some(duplicate) = pending.iter().find(|record| {
+            record.key_package_reference == input.key_package_reference
+                && record.join_after_cursor == input.join_after_cursor
+                && record.welcome_bytes == input.welcome_bytes
+        }) {
+            return Ok(duplicate.clone());
+        }
+        let created_at = pending
+            .iter()
+            .filter(|record| record.key_package_reference == input.key_package_reference)
+            .fold((self.now)(), |at, record| at.max(record.created_at + 1));
         let record = WelcomeQueueRecord {
+            sequence: None,
             target_stable_pubkey: input.target_stable_pubkey,
             key_package_reference: input.key_package_reference,
             welcome_bytes: input.welcome_bytes,
-            created_at: (self.now)(),
+            created_at,
             join_after_cursor: input.join_after_cursor,
         };
         self.storage.store_welcome(record)
@@ -332,6 +399,37 @@ impl Coordinator {
             .fetch_pending_welcomes(target_stable_pubkey, consumed)
     }
 
+    pub fn consume_pending_welcomes(
+        &self,
+        target_stable_pubkey: &str,
+        consumed: &[ConsumedWelcomeRef],
+    ) -> Result<(), StorageError> {
+        self.storage
+            .consume_pending_welcomes(target_stable_pubkey, consumed)
+    }
+
+    pub fn list_pending_welcomes_page(
+        &self,
+        target_stable_pubkey: &str,
+        after_sequence: i64,
+        before_sequence: i64,
+        limit: usize,
+    ) -> Result<Vec<WelcomeQueueRecord>, StorageError> {
+        self.storage.list_pending_welcomes_page(
+            target_stable_pubkey,
+            after_sequence,
+            before_sequence,
+            limit,
+        )
+    }
+
+    pub fn get_last_welcome_sequence(
+        &self,
+        target_stable_pubkey: &str,
+    ) -> Result<i64, StorageError> {
+        self.storage.get_last_welcome_sequence(target_stable_pubkey)
+    }
+
     pub fn delete_expired_welcomes(&self, max_age_threshold: i64) -> Result<usize, StorageError> {
         self.storage.delete_expired_welcomes(max_age_threshold)
     }
@@ -343,6 +441,7 @@ impl Coordinator {
         input: StoreJoinRequestInput,
     ) -> Result<JoinRequestRecord, StorageError> {
         let record = JoinRequestRecord {
+            sequence: None,
             group_id: input.group_id,
             requester_stable_pubkey: input.requester_stable_pubkey,
             key_package_ref: input.key_package_ref,
@@ -357,6 +456,34 @@ impl Coordinator {
         consumed: &[ConsumedJoinRequestRef],
     ) -> Result<Vec<JoinRequestRecord>, StorageError> {
         self.storage.fetch_pending_join_requests(group_id, consumed)
+    }
+
+    pub fn consume_pending_join_requests(
+        &self,
+        group_id: &str,
+        consumed: &[ConsumedJoinRequestRef],
+    ) -> Result<(), StorageError> {
+        self.storage
+            .consume_pending_join_requests(group_id, consumed)
+    }
+
+    pub fn list_pending_join_requests_page(
+        &self,
+        group_id: &str,
+        after_sequence: i64,
+        before_sequence: i64,
+        limit: usize,
+    ) -> Result<Vec<JoinRequestRecord>, StorageError> {
+        self.storage.list_pending_join_requests_page(
+            group_id,
+            after_sequence,
+            before_sequence,
+            limit,
+        )
+    }
+
+    pub fn get_last_join_request_sequence(&self, group_id: &str) -> Result<i64, StorageError> {
+        self.storage.get_last_join_request_sequence(group_id)
     }
 
     pub fn fetch_many_pending_join_requests(
@@ -400,6 +527,24 @@ impl Coordinator {
         self.storage.fetch_group_messages(group_id, after_cursor)
     }
 
+    pub fn list_group_messages_page(
+        &self,
+        group_id: &str,
+        after_cursor: i64,
+        before_cursor: i64,
+        limit: usize,
+    ) -> Result<Vec<GroupMessageRecord>, StorageError> {
+        self.storage
+            .list_group_messages_page(group_id, after_cursor, before_cursor, limit)
+    }
+
+    pub fn get_group_routing(
+        &self,
+        group_id: &str,
+    ) -> Result<Option<GroupRoutingRecord>, StorageError> {
+        self.storage.get_group_routing(group_id)
+    }
+
     pub fn fetch_many_group_messages(
         &self,
         groups: &[FetchGroupMessagesInput],
@@ -407,82 +552,175 @@ impl Coordinator {
         self.storage.fetch_many_group_messages(groups)
     }
 
-    /// Live-tail subscription for a single group. Does NOT replay backlog — the
-    /// adapter fetches backlog separately and dedups by cursor. Unsubscribes on
-    /// drop.
+    /// Single-group subscriptions use the same backlog+live path as multi-group
+    /// subscriptions, matching the current TS coordinator.
     pub fn subscribe_group_messages(self: &Arc<Self>, group_id: &str) -> GroupMessageSubscription {
-        let (tx, rx) = mpsc::unbounded_channel();
-        let subscriber = Subscriber {
-            sender: tx,
-            dedup: false,
-            cursors_by_group: HashMap::new(),
-            buffering: false,
-            buffer: Vec::new(),
-        };
-        let id = self.register_subscriber(group_id, subscriber);
-        GroupMessageSubscription {
-            receiver: rx,
-            coordinator: Arc::downgrade(self),
-            subscriber_id: id,
-            group_ids: vec![group_id.to_string()],
-            unsubscribed: false,
-        }
+        self.subscribe_many_group_messages(&[FetchGroupMessagesInput {
+            group_id: group_id.to_owned(),
+            after_cursor: None,
+        }])
+        .expect("subscription setup is infallible")
     }
 
-    /// Multi-group subscription that merges backlog replay and live delivery
-    /// into one stream, with independent per-group cursors. Backlog is fetched
-    /// after the live subscriber is registered; any live messages that arrive
-    /// during the fetch are buffered and flushed after the backlog, so order is
-    /// always backlog-then-live. Unsubscribes on drop.
+    /// Register live delivery before lazily replaying backlog in small batches.
+    /// Live records arriving during replay are buffered and flushed in order.
     pub fn subscribe_many_group_messages(
         self: &Arc<Self>,
         groups: &[FetchGroupMessagesInput],
     ) -> Result<GroupMessageSubscription, StorageError> {
-        // Dedup group ids preserving input order (TS builds a Map keyed by gid).
         let mut cursors: IndexMap<String, i64> = IndexMap::new();
         for g in groups {
             cursors.insert(g.group_id.clone(), g.after_cursor.unwrap_or(0));
         }
         let group_ids: Vec<String> = cursors.keys().cloned().collect();
+        let initial_cursors: HashMap<_, _> = cursors.into_iter().collect();
 
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(SUBSCRIPTION_QUEUE_CAPACITY);
+        let unread_bytes = Arc::new(AtomicUsize::new(0));
+        let aborted = Arc::new(AtomicBool::new(false));
         let subscriber = Subscriber {
             sender: tx,
-            dedup: true,
-            cursors_by_group: cursors.into_iter().collect(),
+            cursors_by_group: initial_cursors.clone(),
             buffering: true,
             buffer: Vec::new(),
+            unread_bytes: Arc::clone(&unread_bytes),
+            aborted: Arc::clone(&aborted),
+            abort_notify: Arc::new(tokio::sync::Notify::new()),
+            max_bytes: self.max_buffered_live_bytes,
         };
         let id = self.register_many(&group_ids, subscriber);
-
-        // Fetch backlog without holding the coordinator lock; live fan-out that
-        // races in is buffered on the subscriber. Propagate a storage failure
-        // (TS throws here too) and unregister first so we don't leak a subscriber
-        // whose `GroupMessageSubscription` (and its Drop unsubscribe) the caller
-        // never receives.
-        let backlog = match self.storage.fetch_many_group_messages(groups) {
-            Ok(backlog) => backlog,
-            Err(error) => {
-                self.remove_subscriber(id, &group_ids);
-                return Err(error);
+        let coordinator = Arc::clone(self);
+        let replay_groups = group_ids.clone();
+        let handle = tokio::spawn(async move {
+            for group_id in replay_groups {
+                let mut after = initial_cursors.get(&group_id).copied().unwrap_or(0);
+                loop {
+                    let records = match coordinator.storage.list_group_messages_page(
+                        &group_id,
+                        after,
+                        i64::MAX,
+                        REPLAY_BATCH_SIZE,
+                    ) {
+                        Ok(records) => records,
+                        Err(_) => {
+                            coordinator.abort_subscriber(id);
+                            return;
+                        }
+                    };
+                    if records.is_empty() {
+                        break;
+                    }
+                    after = records.last().map(|r| r.cursor).unwrap_or(after);
+                    for record in records {
+                        if !coordinator.replay_send(id, Arc::new(record), false).await {
+                            return;
+                        }
+                    }
+                }
             }
-        };
 
-        {
-            let mut reg = self.inner.lock().unwrap();
-            if let Some(sub) = reg.subscribers.get_mut(&id) {
-                sub.replay_backlog(backlog);
-                sub.finish_buffering();
+            loop {
+                let buffered = {
+                    let mut reg = coordinator.inner.lock().unwrap();
+                    let Some(subscriber) = reg.subscribers.get_mut(&id) else {
+                        return;
+                    };
+                    if subscriber.buffer.is_empty() {
+                        subscriber.buffering = false;
+                        Vec::new()
+                    } else {
+                        std::mem::take(&mut subscriber.buffer)
+                    }
+                };
+                if buffered.is_empty() {
+                    break;
+                }
+                for record in buffered {
+                    if !coordinator.replay_send(id, record, true).await {
+                        return;
+                    }
+                }
             }
-        }
+        });
+        self.replay_handles.lock().unwrap().insert(id, handle);
 
         Ok(GroupMessageSubscription {
             receiver: rx,
             coordinator: Arc::downgrade(self),
             subscriber_id: id,
             group_ids,
+            unread_bytes,
+            aborted,
             unsubscribed: false,
         })
+    }
+
+    async fn replay_send(
+        self: &Arc<Self>,
+        id: u64,
+        record: Arc<GroupMessageRecord>,
+        already_counted: bool,
+    ) -> bool {
+        let (sender, unread, aborted, abort_notify, max_bytes) = {
+            let mut reg = self.inner.lock().unwrap();
+            let Some(subscriber) = reg.subscribers.get_mut(&id) else {
+                return false;
+            };
+            if !subscriber.claim(&record) {
+                if already_counted {
+                    subscriber
+                        .unread_bytes
+                        .fetch_sub(record.opaque_message.len(), Ordering::AcqRel);
+                }
+                return true;
+            }
+            (
+                subscriber.sender.clone(),
+                Arc::clone(&subscriber.unread_bytes),
+                Arc::clone(&subscriber.aborted),
+                Arc::clone(&subscriber.abort_notify),
+                subscriber.max_bytes,
+            )
+        };
+        let notified = abort_notify.notified();
+        tokio::pin!(notified);
+        if aborted.load(Ordering::Acquire) {
+            return false;
+        }
+        let permit = tokio::select! {
+            permit = sender.reserve() => {
+                let Ok(permit) = permit else { return false; };
+                permit
+            }
+            _ = &mut notified => return false,
+        };
+        if aborted.load(Ordering::Acquire) {
+            return false;
+        }
+        if !already_counted {
+            let bytes = record.opaque_message.len();
+            let previous = unread.fetch_add(bytes, Ordering::AcqRel);
+            if previous + bytes > max_bytes {
+                self.abort_subscriber(id);
+                return false;
+            }
+        }
+        permit.send(record);
+        true
+    }
+
+    fn abort_subscriber(&self, id: u64) {
+        let group_ids = {
+            let mut reg = self.inner.lock().unwrap();
+            if let Some(subscriber) = reg.subscribers.get_mut(&id) {
+                subscriber.abort();
+            }
+            reg.group_subscribers
+                .iter()
+                .filter_map(|(gid, ids)| ids.contains(&id).then_some(gid.clone()))
+                .collect::<Vec<_>>()
+        };
+        self.remove_subscriber(id, &group_ids);
     }
 
     pub fn get_active_subscription_count(&self) -> usize {
@@ -490,19 +728,6 @@ impl Coordinator {
     }
 
     // ── internals ───────────────────────────────────────────────────
-
-    fn register_subscriber(&self, group_id: &str, subscriber: Subscriber) -> u64 {
-        let mut reg = self.inner.lock().unwrap();
-        let id = reg.next_id;
-        reg.next_id += 1;
-        reg.subscribers.insert(id, subscriber);
-        reg.group_subscribers
-            .entry(group_id.to_string())
-            .or_default()
-            .insert(id);
-        *reg.refcounts.entry(id).or_insert(0) += 1;
-        id
-    }
 
     fn register_many(&self, group_ids: &[String], subscriber: Subscriber) -> u64 {
         let mut reg = self.inner.lock().unwrap();
@@ -538,8 +763,12 @@ impl Coordinator {
         // Refcount gone → fully unsubscribed: drop the sender so the receiver's
         // `recv` returns None after draining buffered messages.
         if !reg.refcounts.contains_key(&id) {
-            reg.subscribers.remove(&id);
+            if let Some(subscriber) = reg.subscribers.remove(&id) {
+                subscriber.abort_notify.notify_waiters();
+            }
         }
+        drop(reg);
+        self.replay_handles.lock().unwrap().remove(&id);
     }
 
     fn publish_live(&self, record: &GroupMessageRecord) {
@@ -556,10 +785,17 @@ impl Coordinator {
         // record (including the opaque MLS bytes) once per subscriber. Measured
         // ~3-4x cheaper per post at realistic (1-4KB) message sizes.
         let shared = Arc::new(record.clone());
+        let mut aborted = Vec::new();
         for id in ids {
             if let Some(sub) = reg.subscribers.get_mut(&id) {
-                sub.push(shared.clone());
+                if !sub.push(shared.clone()) {
+                    aborted.push(id);
+                }
             }
+        }
+        drop(reg);
+        for id in aborted {
+            self.abort_subscriber(id);
         }
     }
 }

@@ -19,8 +19,8 @@ use crate::storage::{
 };
 use crate::types::{
     ConsumedJoinRequestRef, ConsumedJoinRequestWithGroupRef, ConsumedWelcomeRef,
-    FetchGroupMessagesInput, GroupMessageRecord, JoinRequestRecord, PublishedKeyPackageRecord,
-    WelcomeQueueRecord,
+    FetchGroupMessagesInput, GroupMessageRecord, GroupRoutingRecord, JoinRequestRecord,
+    PublishedKeyPackageMetadata, PublishedKeyPackageRecord, WelcomeQueueRecord,
 };
 
 /// `?`-ergonomic conversion: stringify the driver error into `Backend`, matching
@@ -97,6 +97,8 @@ const KEY_PACKAGE_WELCOME_JOIN_SCHEMA_SQL: &str = "
     );
     CREATE INDEX IF NOT EXISTS idx_welcomes_target_order
         ON welcomes (target_stable_pubkey, id);
+    CREATE INDEX IF NOT EXISTS idx_welcomes_consumed_ref
+        ON welcomes (target_stable_pubkey, key_package_reference, created_at);
 
     CREATE TABLE IF NOT EXISTS join_requests (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -123,21 +125,21 @@ const GROUP_SCHEMA_SQL: &str = "
     );
     CREATE UNIQUE INDEX IF NOT EXISTS idx_group_messages_group_cursor_unique
         ON group_messages (group_id, cursor);
-    CREATE INDEX IF NOT EXISTS idx_group_messages_group_cursor
-        ON group_messages (group_id, cursor);
 ";
 
+const DROP_DUPLICATE_GROUP_INDEX_SQL: &str = "DROP INDEX IF EXISTS idx_group_messages_group_cursor";
+
 const KP_COLUMNS: &str =
-    "stable_pubkey, key_package_ref, key_package_bytes, is_last_resort, published_at, publication_event_json";
+    "id, stable_pubkey, key_package_ref, key_package_bytes, is_last_resort, published_at, publication_event_json";
 
 const KP_SELECT_BY_REF_SQL: &str =
-    "SELECT stable_pubkey, key_package_ref, key_package_bytes, is_last_resort, published_at, publication_event_json \
+    "SELECT id, stable_pubkey, key_package_ref, key_package_bytes, is_last_resort, published_at, publication_event_json \
      FROM key_packages WHERE key_package_ref = ?1 LIMIT 1";
 
 // Mirror the TS consume-by-identity ordering exactly: prefer non-last-resort
 // (oldest first via id ASC), fall back to the newest last-resort (id DESC).
 const KP_CONSUME_BY_IDENTITY_SQL: &str = "\
-SELECT stable_pubkey, key_package_ref, key_package_bytes, is_last_resort, published_at, publication_event_json \
+SELECT id, stable_pubkey, key_package_ref, key_package_bytes, is_last_resort, published_at, publication_event_json \
 FROM key_packages WHERE stable_pubkey = ?1 \
 ORDER BY is_last_resort ASC, \
          CASE WHEN is_last_resort = 0 THEN id END ASC, \
@@ -182,6 +184,7 @@ impl SqliteCoordinatorStorage {
         }
 
         conn.execute_batch(GROUP_SCHEMA_SQL)?;
+        conn.execute_batch(DROP_DUPLICATE_GROUP_INDEX_SQL)?;
 
         // Migration: drop the `encrypted` column. cordn 0.5 made delivery
         // encrypted-only and removed the plaintext/encrypted distinction from
@@ -234,6 +237,7 @@ fn row_to_key_package(row: &Row<'_>) -> rusqlite::Result<PublishedKeyPackageReco
         rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
     })?;
     Ok(PublishedKeyPackageRecord {
+        sequence: Some(row.get("id")?),
         stable_pubkey: row.get("stable_pubkey")?,
         key_package_ref: row.get("key_package_ref")?,
         key_package_bytes: row.get("key_package_bytes")?,
@@ -245,6 +249,7 @@ fn row_to_key_package(row: &Row<'_>) -> rusqlite::Result<PublishedKeyPackageReco
 
 fn row_to_welcome(row: &Row<'_>) -> rusqlite::Result<WelcomeQueueRecord> {
     Ok(WelcomeQueueRecord {
+        sequence: Some(row.get("id")?),
         target_stable_pubkey: row.get("target_stable_pubkey")?,
         key_package_reference: row.get("key_package_reference")?,
         welcome_bytes: row.get("welcome_bytes")?,
@@ -255,6 +260,7 @@ fn row_to_welcome(row: &Row<'_>) -> rusqlite::Result<WelcomeQueueRecord> {
 
 fn row_to_join_request(row: &Row<'_>) -> rusqlite::Result<JoinRequestRecord> {
     Ok(JoinRequestRecord {
+        sequence: Some(row.get("id")?),
         group_id: row.get("group_id")?,
         requester_stable_pubkey: row.get("requester_stable_pubkey")?,
         key_package_ref: row.get("key_package_ref")?,
@@ -292,7 +298,10 @@ impl CoordinatorStorage for SqliteCoordinatorStorage {
                 pub_json,
             ])?;
         }
-        Ok(record)
+        Ok(PublishedKeyPackageRecord {
+            sequence: Some(conn.last_insert_rowid()),
+            ..record
+        })
     }
 
     fn list_key_packages_for_identity(
@@ -311,17 +320,68 @@ impl CoordinatorStorage for SqliteCoordinatorStorage {
         Ok(out)
     }
 
-    fn list_all_key_packages(&self) -> Result<Vec<PublishedKeyPackageRecord>, StorageError> {
+    fn list_all_key_packages(
+        &self,
+        stable_pubkeys: Option<&[String]>,
+    ) -> Result<Vec<PublishedKeyPackageMetadata>, StorageError> {
+        self.list_key_packages_page(0, i64::MAX, stable_pubkeys, usize::MAX)
+    }
+
+    fn list_key_packages_page(
+        &self,
+        after_sequence: i64,
+        before_sequence: i64,
+        stable_pubkeys: Option<&[String]>,
+        limit: usize,
+    ) -> Result<Vec<PublishedKeyPackageMetadata>, StorageError> {
+        if stable_pubkeys.is_some_and(|keys| keys.is_empty()) {
+            return Ok(Vec::new());
+        }
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare_cached(&format!(
-            "SELECT {KP_COLUMNS} FROM key_packages ORDER BY id ASC"
-        ))?;
-        let rows = stmt.query_map([], row_to_key_package)?;
+        let filter = stable_pubkeys
+            .map(|keys| {
+                format!(
+                    " AND stable_pubkey IN ({})",
+                    vec!["?"; keys.len()].join(", ")
+                )
+            })
+            .unwrap_or_default();
+        let sql = format!(
+            "SELECT id, stable_pubkey, key_package_ref, is_last_resort, published_at \
+             FROM key_packages WHERE id > ? AND id < ?{filter} ORDER BY id ASC LIMIT ?"
+        );
+        let mut values = vec![
+            SqlValue::Integer(after_sequence),
+            SqlValue::Integer(before_sequence),
+        ];
+        if let Some(keys) = stable_pubkeys {
+            values.extend(keys.iter().map(|k| SqlValue::Text(k.clone())));
+        }
+        values.push(SqlValue::Integer(limit.min(i64::MAX as usize) as i64));
+        let mut stmt = conn.prepare_cached(&sql)?;
+        let rows = stmt.query_map(params_from_iter(values.iter()), |row| {
+            Ok(PublishedKeyPackageMetadata {
+                sequence: Some(row.get("id")?),
+                stable_pubkey: row.get("stable_pubkey")?,
+                key_package_ref: row.get("key_package_ref")?,
+                is_last_resort: row.get::<_, i64>("is_last_resort")? != 0,
+                published_at: row.get("published_at")?,
+            })
+        })?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);
         }
         Ok(out)
+    }
+
+    fn get_last_key_package_sequence(&self) -> Result<i64, StorageError> {
+        let conn = self.conn.lock().unwrap();
+        Ok(
+            conn.query_row("SELECT COALESCE(MAX(id), 0) FROM key_packages", [], |row| {
+                row.get(0)
+            })?,
+        )
     }
 
     fn get_key_package(
@@ -420,7 +480,10 @@ impl CoordinatorStorage for SqliteCoordinatorStorage {
                 record.join_after_cursor,
             ])?;
         }
-        Ok(record)
+        Ok(WelcomeQueueRecord {
+            sequence: Some(conn.last_insert_rowid()),
+            ..record
+        })
     }
 
     fn fetch_pending_welcomes(
@@ -444,7 +507,7 @@ impl CoordinatorStorage for SqliteCoordinatorStorage {
         }
         let out = {
             let mut stmt = tx.prepare_cached(
-                "SELECT target_stable_pubkey, key_package_reference, welcome_bytes, created_at, join_after_cursor \
+                "SELECT id, target_stable_pubkey, key_package_reference, welcome_bytes, created_at, join_after_cursor \
                  FROM welcomes WHERE target_stable_pubkey = ?1 ORDER BY id ASC",
             )?;
             let rows = stmt.query_map(params![target_stable_pubkey], row_to_welcome)?;
@@ -456,6 +519,62 @@ impl CoordinatorStorage for SqliteCoordinatorStorage {
         };
         tx.commit()?;
         Ok(out)
+    }
+
+    fn consume_pending_welcomes(
+        &self,
+        target_stable_pubkey: &str,
+        consumed: &[ConsumedWelcomeRef],
+    ) -> Result<(), StorageError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare_cached(
+            "DELETE FROM welcomes WHERE target_stable_pubkey = ?1 AND key_package_reference = ?2 AND created_at = ?3",
+        )?;
+        for c in consumed {
+            stmt.execute(params![
+                target_stable_pubkey,
+                &c.key_package_reference,
+                c.created_at
+            ])?;
+        }
+        Ok(())
+    }
+
+    fn list_pending_welcomes_page(
+        &self,
+        target_stable_pubkey: &str,
+        after_sequence: i64,
+        before_sequence: i64,
+        limit: usize,
+    ) -> Result<Vec<WelcomeQueueRecord>, StorageError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, target_stable_pubkey, key_package_reference, welcome_bytes, created_at, join_after_cursor \
+             FROM welcomes WHERE target_stable_pubkey = ?1 AND id > ?2 AND id < ?3 ORDER BY id ASC LIMIT ?4",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                target_stable_pubkey,
+                after_sequence,
+                before_sequence,
+                limit.min(i64::MAX as usize) as i64
+            ],
+            row_to_welcome,
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    fn get_last_welcome_sequence(&self, target_stable_pubkey: &str) -> Result<i64, StorageError> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.query_row(
+            "SELECT COALESCE(MAX(id), 0) FROM welcomes WHERE target_stable_pubkey = ?1",
+            params![target_stable_pubkey],
+            |row| row.get(0),
+        )?)
     }
 
     fn delete_expired_welcomes(&self, max_age_threshold: i64) -> Result<usize, StorageError> {
@@ -477,18 +596,18 @@ impl CoordinatorStorage for SqliteCoordinatorStorage {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
 
-        let existing: Option<()> = {
+        let existing: Option<i64> = {
             let mut stmt = tx.prepare_cached(
-                "SELECT 1 FROM join_requests WHERE group_id = ?1 AND requester_stable_pubkey = ?2 LIMIT 1",
+                "SELECT id FROM join_requests WHERE group_id = ?1 AND requester_stable_pubkey = ?2 LIMIT 1",
             )?;
             stmt.query_row(
                 params![&record.group_id, &record.requester_stable_pubkey],
-                |_| Ok(()),
+                |row| row.get(0),
             )
             .optional()?
         };
 
-        if existing.is_some() {
+        if let Some(sequence) = existing {
             // Re-request: refresh in place (see updateJoinRequestOnReRequestStatement).
             {
                 let mut stmt = tx.prepare_cached(
@@ -503,7 +622,10 @@ impl CoordinatorStorage for SqliteCoordinatorStorage {
                 ])?;
             }
             tx.commit()?;
-            return Ok(record);
+            return Ok(JoinRequestRecord {
+                sequence: Some(sequence),
+                ..record
+            });
         }
 
         // New row — enforce the per-group cap only on the insert path. A refresh
@@ -530,8 +652,12 @@ impl CoordinatorStorage for SqliteCoordinatorStorage {
                 record.created_at,
             ])?;
         }
+        let sequence = tx.last_insert_rowid();
         tx.commit()?;
-        Ok(record)
+        Ok(JoinRequestRecord {
+            sequence: Some(sequence),
+            ..record
+        })
     }
 
     fn fetch_pending_join_requests(
@@ -551,7 +677,7 @@ impl CoordinatorStorage for SqliteCoordinatorStorage {
         }
         let out = {
             let mut stmt = tx.prepare_cached(
-                "SELECT group_id, requester_stable_pubkey, key_package_ref, created_at \
+                "SELECT id, group_id, requester_stable_pubkey, key_package_ref, created_at \
                  FROM join_requests WHERE group_id = ?1 ORDER BY id ASC",
             )?;
             let rows = stmt.query_map(params![group_id], row_to_join_request)?;
@@ -597,7 +723,7 @@ impl CoordinatorStorage for SqliteCoordinatorStorage {
             .join(", ");
         let sql = format!(
             "WITH requested(group_order, group_id) AS (VALUES {placeholders}) \
-             SELECT jr.group_id, jr.requester_stable_pubkey, jr.key_package_ref, jr.created_at \
+             SELECT jr.id, jr.group_id, jr.requester_stable_pubkey, jr.key_package_ref, jr.created_at \
              FROM requested r JOIN join_requests jr ON jr.group_id = r.group_id \
              ORDER BY r.group_order ASC, jr.id ASC"
         );
@@ -617,6 +743,58 @@ impl CoordinatorStorage for SqliteCoordinatorStorage {
         };
         tx.commit()?;
         Ok(out)
+    }
+
+    fn consume_pending_join_requests(
+        &self,
+        group_id: &str,
+        consumed: &[ConsumedJoinRequestRef],
+    ) -> Result<(), StorageError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare_cached(
+            "DELETE FROM join_requests WHERE group_id = ?1 AND requester_stable_pubkey = ?2 AND created_at = ?3",
+        )?;
+        for c in consumed {
+            stmt.execute(params![group_id, &c.requester_stable_pubkey, c.created_at])?;
+        }
+        Ok(())
+    }
+
+    fn list_pending_join_requests_page(
+        &self,
+        group_id: &str,
+        after_sequence: i64,
+        before_sequence: i64,
+        limit: usize,
+    ) -> Result<Vec<JoinRequestRecord>, StorageError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, group_id, requester_stable_pubkey, key_package_ref, created_at \
+             FROM join_requests WHERE group_id = ?1 AND id > ?2 AND id < ?3 ORDER BY id ASC LIMIT ?4",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                group_id,
+                after_sequence,
+                before_sequence,
+                limit.min(i64::MAX as usize) as i64
+            ],
+            row_to_join_request,
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    fn get_last_join_request_sequence(&self, group_id: &str) -> Result<i64, StorageError> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.query_row(
+            "SELECT COALESCE(MAX(id), 0) FROM join_requests WHERE group_id = ?1",
+            params![group_id],
+            |row| row.get(0),
+        )?)
     }
 
     fn delete_expired_join_requests(&self, max_age_threshold: i64) -> Result<usize, StorageError> {
@@ -708,6 +886,53 @@ impl CoordinatorStorage for SqliteCoordinatorStorage {
         Ok(out)
     }
 
+    fn list_group_messages_page(
+        &self,
+        group_id: &str,
+        after_cursor: i64,
+        before_cursor: i64,
+        limit: usize,
+    ) -> Result<Vec<GroupMessageRecord>, StorageError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare_cached(
+            "SELECT cursor, group_id, opaque_message, created_at FROM group_messages \
+             WHERE group_id = ?1 AND cursor > ?2 AND cursor < ?3 ORDER BY cursor ASC LIMIT ?4",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                group_id,
+                after_cursor,
+                before_cursor,
+                limit.min(i64::MAX as usize) as i64
+            ],
+            row_to_group_message,
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    fn get_group_routing(
+        &self,
+        group_id: &str,
+    ) -> Result<Option<GroupRoutingRecord>, StorageError> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row(
+                "SELECT group_id, last_message_cursor FROM group_routing WHERE group_id = ?1",
+                params![group_id],
+                |row| {
+                    Ok(GroupRoutingRecord {
+                        group_id: row.get(0)?,
+                        last_message_cursor: row.get(1)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
     fn fetch_many_group_messages(
         &self,
         groups: &[FetchGroupMessagesInput],
@@ -788,6 +1013,14 @@ mod tests {
         assert!(names
             .iter()
             .any(|n| n == "idx_key_packages_identity_last_resort_order"));
+        let duplicate_index: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_group_messages_group_cursor'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(duplicate_index, 0);
     }
 
     #[test]

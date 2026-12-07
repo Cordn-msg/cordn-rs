@@ -98,9 +98,17 @@ fn rust_reads_ts_written_db() {
     // (2) key_packages — raw bytes RS reads must equal TS's encodeKeyPackage
     //     output; is_last_resort maps INTEGER 0/1 → bool; publication_event_json
     //     round-trips to the same JSON value.
-    let mut kps = storage
-        .list_all_key_packages()
-        .expect("list_all_key_packages");
+    let mut kps: Vec<_> = storage
+        .list_all_key_packages(None)
+        .expect("list_all_key_packages")
+        .iter()
+        .map(|kp| {
+            storage
+                .get_key_package(&kp.key_package_ref)
+                .expect("get_key_package")
+                .expect("listed key package exists")
+        })
+        .collect();
     kps.sort_by(|a, b| a.key_package_ref.cmp(&b.key_package_ref));
     m.key_packages
         .sort_by(|a, b| a.key_package_ref.cmp(&b.key_package_ref));

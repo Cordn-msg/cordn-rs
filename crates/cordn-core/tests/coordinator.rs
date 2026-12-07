@@ -237,27 +237,64 @@ async fn fetch_many_preserves_input_group_order() {
     );
 }
 
-// ── pub/sub: single-group (live-tail only) ──────────────────────────
+// ── pub/sub: single-group backlog + live ────────────────────────────
 
 #[tokio::test]
-async fn single_subscribe_is_live_tail_only_no_backlog_replay() {
-    // The coordinator's single-group subscribe does NOT replay backlog — the
-    // adapter does that. A message posted before subscribe is not delivered.
+async fn single_subscribe_replays_backlog_then_live() {
     let (coord, _tick) = coord();
     let first = post(&coord, "group-live", &[1]);
 
     let mut sub = coord.subscribe_group_messages("group-live");
-
     let second = post(&coord, "group-live", &[2]);
 
-    let received = sub.recv().await.unwrap();
-    // First delivered message is the live `second`, not the pre-subscribe
-    // `first` (which lives only in fetch backlog).
-    assert_eq!(received.cursor, second.cursor);
-    assert_ne!(received.cursor, first.cursor);
+    assert_eq!(sub.recv().await.unwrap().cursor, first.cursor);
+    assert_eq!(sub.recv().await.unwrap().cursor, second.cursor);
 
     sub.unsubscribe();
     assert_eq!(sub.recv().await, None);
+}
+
+#[tokio::test]
+async fn stalled_subscription_aborts_at_byte_budget_and_unregisters() {
+    let coord = Coordinator::new(CoordinatorOptions {
+        cleanup_interval_ms: Some(0),
+        max_buffered_live_bytes: Some(8),
+        ..CoordinatorOptions::default()
+    });
+    let mut sub = coord.subscribe_group_messages("g");
+    post(&coord, "g", &[0; 9]);
+    assert!(sub.is_aborted());
+    assert_eq!(coord.get_active_subscription_count(), 0);
+    assert_eq!(sub.recv().await, None);
+}
+
+#[tokio::test]
+async fn abort_during_replay_keeps_queued_byte_accounting_consistent() {
+    let coord = Coordinator::new(CoordinatorOptions {
+        cleanup_interval_ms: Some(0),
+        max_buffered_live_bytes: Some(12),
+        ..CoordinatorOptions::default()
+    });
+    post(&coord, "g", &[0; 5]);
+    post(&coord, "g", &[0; 5]);
+    let mut sub = coord.subscribe_group_messages("g");
+    post(&coord, "g", &[0; 6]);
+    tokio::task::yield_now().await;
+    assert!(sub.is_aborted());
+    assert!(sub.recv().await.is_some());
+}
+
+#[tokio::test]
+async fn large_backlog_is_replayed_in_order_with_bounded_queue() {
+    let (coord, _tick) = coord();
+    for _ in 0..300 {
+        post(&coord, "g", &[1]);
+    }
+    let mut sub = coord.subscribe_group_messages("g");
+    for cursor in 1..=300 {
+        assert_eq!(sub.recv().await.unwrap().cursor, cursor);
+    }
+    assert!(!sub.is_aborted());
 }
 
 #[tokio::test]
