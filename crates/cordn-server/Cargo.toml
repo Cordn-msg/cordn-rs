@@ -25,15 +25,13 @@ tracing = "0.1"
 # into request extensions (`ctx.extensions.get::<ClientPubkey>()`) and the full
 # client-signed request event as `InboundEvent`, and rewrites the rmcp request
 # id to the Nostr event id (`ctx.id`).
-# Pinned to upstream main c501e01 (mirrored on our vendor/contextvm-sdk branch with
-# the contextvm-docs gitlink removed — cargo cannot init that URL-less submodule)
-# for the worker-startup MCP handshake fix: a client `notifications/cancelled`
-# published while the server was offline (relay-stored, replayed on restart)
-# previously hit the fresh rmcp session before `initialize` and killed the
-# coordinator.
-# ponytail: flip back to a released version (>=0.2.3) once published upstream.
-contextvm-sdk = { git = "https://github.com/Cordn-msg/cordn-rs.git", rev = "0cefd28e39ad0c4ec17870b1bc7c223c380919a4", optional = true }
-rmcp = { version = "1.8", features = ["server", "macros"], optional = true }
+# 0.3.0 carries the worker-startup MCP handshake fix cordn needs (a client
+# `notifications/cancelled` replayed before `initialize` used to kill the
+# coordinator) and the rmcp 3 upgrade. It replaced our `vendor/contextvm-sdk`
+# git mirror, which existed only until that fix was published.
+contextvm-sdk = { version = "0.3.0", optional = true }
+# Must match contextvm-sdk's rmcp. rmcp types are part of the SDK's public API.
+rmcp = { version = "3.12", features = ["server", "macros"], optional = true }
 schemars = { version = "1", optional = true }
 anyhow = { version = "1", optional = true }
 tracing-subscriber = { version = "0.3", optional = true, features = ["env-filter"] }
