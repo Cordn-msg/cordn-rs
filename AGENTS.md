@@ -330,7 +330,10 @@ These invariants come from the TS `AGENTS.md` and are load-bearing.
   `next` continuation. Continuations retain the first page's high-water
   snapshot and deletion-safe insertion-sequence cursors. Omitting `limit`
   preserves the legacy unbounded response. `kp_list.search` canonicalizes
-  exact hex/npub identities before filtering and pagination.
+  exact hex/npub identities before filtering and pagination. Bounded `kp_list`
+  pages are newest-first: a continuation pins the lower bound at `0` and moves
+  the exclusive upper bound down to the last returned sequence, while the
+  legacy no-limit read keeps ascending insertion order.
 
 ## Storage / DB parity (the drop-in contract)
 

@@ -114,10 +114,59 @@ fn keyset_pages_survive_deleted_cursor_records_and_filter_identities() {
                 last.sequence.unwrap() + 1,
                 Some(&["alice".to_string()]),
                 10,
+                false,
             )
             .unwrap();
         assert_eq!(page.len(), 1);
         assert_eq!(page[0].key_package_ref, "a2");
+    });
+}
+
+#[test]
+fn descending_key_package_pages_walk_newest_first() {
+    each_backend(|storage| {
+        for (identity, kp_ref, at) in [("alice", "a1", 1), ("bob", "b1", 2), ("alice", "a2", 3)] {
+            storage
+                .publish_key_package(kp(identity, kp_ref, false, at))
+                .unwrap();
+        }
+        let refs = |records: Vec<cordn_core::PublishedKeyPackageMetadata>| {
+            records
+                .iter()
+                .map(|r| r.key_package_ref.clone())
+                .collect::<Vec<_>>()
+        };
+        // Unfiltered: newest first, and the upper bound moves down per page.
+        let all = storage
+            .list_key_packages_page(0, i64::MAX, None, 10, true)
+            .unwrap();
+        assert_eq!(refs(all.clone()), vec!["a2", "b1", "a1"]);
+        let second = storage
+            .list_key_packages_page(0, all[0].sequence.unwrap(), None, 10, true)
+            .unwrap();
+        assert_eq!(refs(second), vec!["b1", "a1"]);
+
+        // Filtered pages must walk downward too.
+        let alice = storage
+            .list_key_packages_page(0, i64::MAX, Some(&["alice".to_string()]), 10, true)
+            .unwrap();
+        assert_eq!(refs(alice.clone()), vec!["a2", "a1"]);
+        let alice_second = storage
+            .list_key_packages_page(
+                0,
+                alice[0].sequence.unwrap(),
+                Some(&["alice".to_string()]),
+                10,
+                true,
+            )
+            .unwrap();
+        assert_eq!(refs(alice_second), vec!["a1"]);
+
+        // The legacy ascending read is unchanged.
+        let ascending = storage
+            .list_key_packages_page(0, i64::MAX, None, 10, false)
+            .unwrap();
+        assert_eq!(refs(ascending), vec!["a1", "b1", "a2"]);
     });
 }
 

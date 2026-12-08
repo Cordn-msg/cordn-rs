@@ -86,12 +86,14 @@ pub trait CoordinatorStorage: Send + Sync {
         stable_pubkeys: Option<&[String]>,
     ) -> Result<Vec<PublishedKeyPackageMetadata>, StorageError>;
 
+    /// Newest-first when `descending`; ascending insertion order otherwise.
     fn list_key_packages_page(
         &self,
         after_sequence: i64,
         before_sequence: i64,
         stable_pubkeys: Option<&[String]>,
         limit: usize,
+        descending: bool,
     ) -> Result<Vec<PublishedKeyPackageMetadata>, StorageError>;
 
     fn get_last_key_package_sequence(&self) -> Result<i64, StorageError>;

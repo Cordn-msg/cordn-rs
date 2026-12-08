@@ -4,7 +4,7 @@ members = ["crates/cordn-core", "crates/cordn-server"]
 exclude = ["references", "apps/cordn-coordinator/src-tauri"]
 
 [workspace.package]
-version = "0.6.2"
+version = "0.6.3"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"

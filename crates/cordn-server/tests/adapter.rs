@@ -638,6 +638,18 @@ async fn key_package_pages_keep_search_and_snapshot() {
     seed_kp(&a, ALICE, "a1");
     seed_kp(&a, BOB, "b1");
     seed_kp(&a, ALICE, "a2");
+    // The legacy no-limit read keeps ascending insertion order.
+    let legacy = a
+        .list_available_key_packages(ListAvailableKeyPackagesInput::default(), ALICE)
+        .unwrap();
+    assert_eq!(
+        legacy
+            .key_packages
+            .iter()
+            .map(|kp| kp.kp_ref.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a1", "b1", "a2"]
+    );
     let npub = bech32::encode::<bech32::Bech32>(
         bech32::Hrp::parse("npub").unwrap(),
         &hex::decode(ALICE).unwrap(),
@@ -653,8 +665,11 @@ async fn key_package_pages_keep_search_and_snapshot() {
             ALICE,
         )
         .unwrap();
-    assert_eq!(first.key_packages[0].kp_ref, "a1");
+    // Bounded pages are newest-first, and the continuation pins the lower
+    // bound at 0 while the upper bound moves down.
+    assert_eq!(first.key_packages[0].kp_ref, "a2");
     let next = first.next.unwrap();
+    assert!(next.cursor.starts_with("0:"), "cursor was {}", next.cursor);
     assert_eq!(next.search, Some(vec![ALICE.to_string()]));
     seed_kp(&a, ALICE, "a3");
     let second = a
@@ -673,9 +688,43 @@ async fn key_package_pages_keep_search_and_snapshot() {
             .iter()
             .map(|kp| kp.kp_ref.as_str())
             .collect::<Vec<_>>(),
-        vec!["a2"]
+        vec!["a1"]
     );
     assert!(second.next.is_none());
+}
+
+#[tokio::test]
+async fn bounded_key_package_pages_walk_downward_without_gaps() {
+    let (a, _t) = adapter();
+    // More records than one storage batch, so paging must advance the moving
+    // upper bound between batches.
+    for index in 0..40 {
+        seed_kp(&a, ALICE, &format!("kp-{index:02}"));
+    }
+    let mut seen: Vec<String> = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page = a
+            .list_available_key_packages(
+                ListAvailableKeyPackagesInput {
+                    search: None,
+                    cursor: cursor.clone(),
+                    limit: Some(10),
+                },
+                ALICE,
+            )
+            .unwrap();
+        seen.extend(page.key_packages.iter().map(|kp| kp.kp_ref.clone()));
+        match page.next {
+            Some(next) => cursor = Some(next.cursor),
+            None => break,
+        }
+    }
+    let expected: Vec<String> = (0..40)
+        .rev()
+        .map(|index| format!("kp-{index:02}"))
+        .collect();
+    assert_eq!(seen, expected);
 }
 
 #[tokio::test]
