@@ -326,13 +326,16 @@ impl CoordinatorAdapter {
             input.cursor.as_deref(),
             self.coordinator.get_last_key_package_sequence()? + 1,
         )?;
+        // Bounded reads are newest-first: the latest key packages are the ones
+        // a person can actually be invited with. The legacy no-limit read
+        // above keeps ascending storage order.
         let result = collect_page(
             limit,
             0,
-            cursor.after,
-            |after, batch| {
+            cursor.before,
+            |before, batch| {
                 self.coordinator
-                    .list_key_packages_page(after, cursor.before, search.as_deref(), batch)
+                    .list_key_packages_page(cursor.after, before, search.as_deref(), batch, true)
                     .map_err(AdapterError::from)
             },
             |record| record.sequence.unwrap_or(0),
@@ -340,10 +343,12 @@ impl CoordinatorAdapter {
         )?;
         Ok(ListAvailableKeyPackagesOutput {
             key_packages: result.items,
-            next: continuation(result.has_more, result.last, cursor.before).map(|next| {
+            // Descending continuations move the exclusive upper bound down to
+            // the last returned sequence; the lower bound stays at 0.
+            next: result.last.filter(|_| result.has_more).map(|last| {
                 ListAvailableKeyPackagesNext {
                     search,
-                    cursor: next,
+                    cursor: encode_storage_cursor(0, last),
                     limit,
                 }
             }),
@@ -944,10 +949,12 @@ struct Collected<R> {
     bytes: usize,
 }
 
+/// `bound` is the moving sequence bound: `after` for ascending reads,
+/// `before` for descending ones. `fetch` decides which way it moves.
 fn collect_page<T, R, F, K, M>(
     limit: usize,
     initial_bytes: usize,
-    mut after: i64,
+    mut bound: i64,
     mut fetch: F,
     sequence: K,
     map: M,
@@ -964,7 +971,7 @@ where
     let mut has_more = false;
     loop {
         let requested = (limit - items.len() + 1).min(STORAGE_BATCH_SIZE);
-        let batch = fetch(after, requested)?;
+        let batch = fetch(bound, requested)?;
         let batch_len = batch.len();
         let mut stopped = false;
         for record in batch {
@@ -986,7 +993,7 @@ where
                     "Storage record is missing its pagination sequence".into(),
                 ));
             }
-            after = position;
+            bound = position;
             last = Some(position);
             bytes += size;
             items.push(item);

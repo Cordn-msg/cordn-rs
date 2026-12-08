@@ -310,7 +310,7 @@ dependencies = [
 
 [[package]]
 name = "cordn-core"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "hex",
  "indexmap",
@@ -324,7 +324,7 @@ dependencies = [
 
 [[package]]
 name = "cordn-server"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "anyhow",
  "async-trait",

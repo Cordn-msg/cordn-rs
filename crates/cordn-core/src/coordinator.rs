@@ -329,9 +329,15 @@ impl Coordinator {
         before_sequence: i64,
         stable_pubkeys: Option<&[String]>,
         limit: usize,
+        descending: bool,
     ) -> Result<Vec<PublishedKeyPackageMetadata>, StorageError> {
-        self.storage
-            .list_key_packages_page(after_sequence, before_sequence, stable_pubkeys, limit)
+        self.storage.list_key_packages_page(
+            after_sequence,
+            before_sequence,
+            stable_pubkeys,
+            limit,
+            descending,
+        )
     }
 
     pub fn get_last_key_package_sequence(&self) -> Result<i64, StorageError> {

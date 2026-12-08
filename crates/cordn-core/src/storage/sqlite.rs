@@ -324,7 +324,7 @@ impl CoordinatorStorage for SqliteCoordinatorStorage {
         &self,
         stable_pubkeys: Option<&[String]>,
     ) -> Result<Vec<PublishedKeyPackageMetadata>, StorageError> {
-        self.list_key_packages_page(0, i64::MAX, stable_pubkeys, usize::MAX)
+        self.list_key_packages_page(0, i64::MAX, stable_pubkeys, usize::MAX, false)
     }
 
     fn list_key_packages_page(
@@ -333,6 +333,7 @@ impl CoordinatorStorage for SqliteCoordinatorStorage {
         before_sequence: i64,
         stable_pubkeys: Option<&[String]>,
         limit: usize,
+        descending: bool,
     ) -> Result<Vec<PublishedKeyPackageMetadata>, StorageError> {
         if stable_pubkeys.is_some_and(|keys| keys.is_empty()) {
             return Ok(Vec::new());
@@ -346,9 +347,10 @@ impl CoordinatorStorage for SqliteCoordinatorStorage {
                 )
             })
             .unwrap_or_default();
+        let order = if descending { "DESC" } else { "ASC" };
         let sql = format!(
             "SELECT id, stable_pubkey, key_package_ref, is_last_resort, published_at \
-             FROM key_packages WHERE id > ? AND id < ?{filter} ORDER BY id ASC LIMIT ?"
+             FROM key_packages WHERE id > ? AND id < ?{filter} ORDER BY id {order} LIMIT ?"
         );
         let mut values = vec![
             SqlValue::Integer(after_sequence),

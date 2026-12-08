@@ -158,9 +158,13 @@ impl CoordinatorStorage for InMemoryCoordinatorStorage {
         before_sequence: i64,
         stable_pubkeys: Option<&[String]>,
         limit: usize,
+        descending: bool,
     ) -> Result<Vec<PublishedKeyPackageMetadata>, StorageError> {
-        Ok(self
-            .list_all_key_packages(stable_pubkeys)?
+        let mut records = self.list_all_key_packages(stable_pubkeys)?;
+        if descending {
+            records.reverse();
+        }
+        Ok(records
             .into_iter()
             .filter(|r| {
                 r.sequence
