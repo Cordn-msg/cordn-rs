@@ -26,8 +26,8 @@ jobs:
       - name: test
         run: cargo test
 
-  # The full server binary: rmcp glue + contextvm-sdk (from crates.io since
-  # 0.2.1). Lints + compiles methods.rs / main.rs.
+  # The full server binary: rmcp glue + contextvm-sdk (crates.io). Lints +
+  # compiles methods.rs / main.rs.
   server:
     runs-on: ubuntu-latest
     steps:

@@ -139,20 +139,24 @@ worker rewrites the request id to the event id). The adapter (step 5) reads
 `OpenStreamWriter` from extensions for streaming tools. Shipped as
 `contextvm-sdk` 0.2.1 on crates.io; `cordn-server` depends on it by version.
 
-### Resolved: `contextvm-sdk` git pin (`vendor/contextvm-sdk` branch)
+### Resolved: `contextvm-sdk` dependency (0.3.0, crates.io)
 
-Upstream `rs-sdk` main carries a post-0.2.2 fix (c501e01, "drive the MCP
-handshake once at worker startup") that cordn needs: without it, a client
-`notifications/cancelled` published while the server is offline — e.g. a
-request that times out during a stop — is relay-replayed into the fresh rmcp
-session before `initialize` and kills the coordinator. Upstream cannot be
-fetched as a cargo git dep because the repo tree carries a `contextvm-docs`
-submodule gitlink with no `.gitmodules` URL (cargo/git fail initializing it),
-so the exact `c501e01` tree is mirrored on this repo's
-`vendor/contextvm-sdk` branch with only that gitlink removed
-(`git archive c501e01 | tar -x --exclude=contextvm-docs`), and
-`crates/cordn-server/Cargo.toml` pins the rev on that branch. When upstream
-releases ≥0.2.3, flip the dep back to a version and delete the branch.
+`cordn-server` depends on the published `contextvm-sdk` 0.3.0.
+
+History: 0.2.1 was too old, and `rs-sdk` main carried a post-0.2.2 fix
+(c501e01, "drive the MCP handshake once at worker startup") cordn needed:
+without it, a client `notifications/cancelled` published while the server was
+offline — e.g. a request that times out during a stop — was relay-replayed into
+the fresh rmcp session before `initialize` and killed the coordinator. Upstream
+could not then be fetched as a cargo git dep because the repo tree carried a
+`contextvm-docs` submodule gitlink with no `.gitmodules` URL, so that tree was
+mirrored on a `vendor/contextvm-sdk` branch here and pinned by rev. 0.3.0 ships
+that fix, so the dependency is a plain crates.io version again and the vendor
+branch is obsolete; delete it now that a release ships without it.
+
+0.3.0 upgrades rmcp from 1.8 to 3.12. rmcp types are part of the SDK's public
+API, so `cordn-server`'s direct `rmcp` dependency must match: `ServerInfo` is
+`ServerConfig` (rmcp 3's name for the same `InitializeResult` alias).
 
 ### Resolved: inbound publication Nostr event (`InboundEvent`)
 
