@@ -63,6 +63,9 @@ jobs:
           targets: x86_64-linux-android
       - working-directory: apps/cordn-coordinator
         run: pnpm install --frozen-lockfile
+      # Fail loudly when the app lockfile is stale instead of letting cargo
+      # re-resolve and build coordinator code the lock does not name.
+      - run: cargo metadata --locked --manifest-path apps/cordn-coordinator/src-tauri/Cargo.toml > /dev/null
       - working-directory: apps/cordn-coordinator
         run: pnpm check
       - working-directory: apps/cordn-coordinator

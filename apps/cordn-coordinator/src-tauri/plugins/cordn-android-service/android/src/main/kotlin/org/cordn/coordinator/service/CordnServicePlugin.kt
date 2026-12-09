@@ -36,6 +36,13 @@ class CordnServicePlugin(private val activity: Activity) : Plugin(activity) {
     fun start(invoke: Invoke) {
         try {
             val args = invoke.parseArgs(StartArgs::class.java)
+            // Importing a key swaps the coordinator identity; keeping rows from
+            // the previous one would serve a stale queue under a new npub.
+            if (args.privateKeyHex != null &&
+                File(activity.noBackupFilesDir, "cordn.sqlite").exists()
+            ) {
+                return invoke.reject("Erase coordinator data before importing an identity")
+            }
             val intent = Intent(activity, CordnService::class.java)
                 .putExtra(CordnService.EXTRA_CONFIG, args.configJson)
             args.privateKeyHex?.let {
@@ -65,7 +72,12 @@ class CordnServicePlugin(private val activity: Activity) : Plugin(activity) {
     fun config(invoke: Invoke) {
         val response = JSObject()
         val file = File(activity.noBackupFilesDir, "cordn-config.json")
-        response.put("config", if (file.exists()) JSONObject(file.readText()) else JSONObject.NULL)
+        val saved = if (file.exists()) {
+            runCatching { JSONObject(file.readText()) }.getOrNull()
+        } else {
+            null
+        }
+        response.put("config", saved ?: JSONObject.NULL)
         invoke.resolve(response)
     }
 
@@ -78,8 +90,12 @@ class CordnServicePlugin(private val activity: Activity) : Plugin(activity) {
             response.put("logs", tail(File(activity.noBackupFilesDir, "cordn.log")))
             response.put(
                 "storageBytes",
-                listOf(databaseFile, File("${databaseFile.path}-wal"), File("${databaseFile.path}-shm"))
-                    .sumOf { it.length() },
+                listOf(
+                    databaseFile,
+                    File("${databaseFile.path}-wal"),
+                    File("${databaseFile.path}-shm"),
+                    File(activity.noBackupFilesDir, "cordn.log"),
+                ).sumOf { it.length() },
             )
             val running = statusFile.exists() &&
                 JSONObject(statusFile.readText()).optString("state") == "running"
@@ -158,11 +174,21 @@ class CordnServicePlugin(private val activity: Activity) : Plugin(activity) {
 
     private fun status(stateOverride: String? = null): JSObject {
         val file = File(activity.noBackupFilesDir, "cordn-status.json")
-        val stored = if (file.exists()) JSONObject(file.readText()) else JSONObject()
+        val stored = if (file.exists()) {
+            runCatching { JSONObject(file.readText()) }.getOrNull() ?: JSONObject()
+        } else {
+            JSONObject()
+        }
         val response = JSObject()
         var state = stateOverride ?: stored.optString("state", "stopped")
-        if (stateOverride == null && state in setOf("starting", "running", "stopping") && !serviceRunning()) {
-            state = "stopped"
+        if (stateOverride == null) {
+            val running = serviceRunning()
+            if (state in setOf("starting", "running", "stopping") && !running) {
+                state = "stopped"
+            } else if (running && !file.exists()) {
+                // The service exists but has not written its status file yet.
+                state = "starting"
+            }
         }
         response.put("state", state)
         for (key in listOf("publicKey", "lastError")) {
