@@ -61,6 +61,9 @@ jobs:
           echo "CORDN_ANDROID_VERSION_CODE=$version_code" >> "$GITHUB_ENV"
       - working-directory: apps/cordn-coordinator
         run: pnpm install --frozen-lockfile
+      # Fail loudly when the app lockfile is stale instead of letting cargo
+      # re-resolve and build coordinator code the lock does not name.
+      - run: cargo metadata --locked --manifest-path apps/cordn-coordinator/src-tauri/Cargo.toml > /dev/null
       - name: Build signed APK
         working-directory: apps/cordn-coordinator
         env:

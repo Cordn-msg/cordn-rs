@@ -181,10 +181,7 @@
 			await requestNotificationPermission().catch(() => undefined);
 			status = await start(
 				{
-					relayUrls: relays
-						.split(/[\n,]/)
-						.map((relay) => relay.trim())
-						.filter(Boolean),
+					relayUrls: relaysList,
 					serverName,
 					serverAbout: serverAbout.trim() || null,
 					serverWebsite: serverWebsite.trim() || null,
@@ -400,7 +397,7 @@
 			<summary>
 				<span>
 					<strong>Configuration</strong>
-					<small>{relayCount} {relayCount === 1 ? 'relay' : 'relays'} · {maxAgeDays}-day retention</small>
+					<small>{relayCount} {relayCount === 1 ? 'relay' : 'relays'}</small>
 				</span>
 			</summary>
 			<fieldset disabled={active || busy} aria-label="Coordinator configuration">
@@ -427,8 +424,9 @@
 
 				<div class="row">
 					<label>
-						<span>Retention days</span>
+						<span>Welcome &amp; join-request retention (days)</span>
 						<input bind:value={maxAgeDays} type="number" min="0" max="3650" required />
+						<small>0 keeps everything. Messages and key packages are kept until erased.</small>
 					</label>
 					<label class="toggle">
 						<input bind:checked={isAnnounced} type="checkbox" />

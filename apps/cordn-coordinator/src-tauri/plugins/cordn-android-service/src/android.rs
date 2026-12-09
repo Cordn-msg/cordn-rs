@@ -88,9 +88,14 @@ pub extern "system" fn Java_org_cordn_coordinator_service_CordnNative_stopCoordi
 }
 
 fn init_logging(data_dir: &Path) {
-    // ponytail: one current-process log file; add rotation if field logs become noisy.
+    // ponytail: appended across restarts so a crash log survives; add rotation
+    // when cordn.log gets big (the UI only ever reads its last 64 KiB).
     LOGGING.call_once(|| {
-        if let Ok(file) = std::fs::File::create(data_dir.join("cordn.log")) {
+        if let Ok(file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(data_dir.join("cordn.log"))
+        {
             let _ = tracing_subscriber::fmt()
                 .with_ansi(false)
                 .with_writer(Mutex::new(file))

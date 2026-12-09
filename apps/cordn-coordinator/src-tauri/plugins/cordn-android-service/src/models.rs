@@ -11,22 +11,6 @@ pub struct CoordinatorConfig {
     pub max_age_days: u32,
 }
 
-impl Default for CoordinatorConfig {
-    fn default() -> Self {
-        Self {
-            relay_urls: vec![
-                "wss://relay.contextvm.org".into(),
-                "wss://relay.nostr.net".into(),
-            ],
-            server_name: "cordn-server".into(),
-            server_about: None,
-            server_website: None,
-            is_announced: false,
-            max_age_days: 30,
-        }
-    }
-}
-
 impl CoordinatorConfig {
     pub(crate) fn validate(&self) -> crate::Result<()> {
         if self.server_name.trim().is_empty() {
@@ -65,6 +49,8 @@ pub struct ServiceStatus {
     pub state: String,
     pub public_key: Option<String>,
     pub last_error: Option<String>,
+    /// Always recomputed by the Kotlin plugin; never persisted in the status file.
+    #[serde(skip_serializing)]
     pub battery_exempt: bool,
 }
 
@@ -115,14 +101,41 @@ pub struct ConfigResponse {
 mod tests {
     use super::*;
 
+    fn config(relay_urls: Vec<String>) -> CoordinatorConfig {
+        CoordinatorConfig {
+            relay_urls,
+            server_name: "cordn-server".into(),
+            server_about: None,
+            server_website: None,
+            is_announced: false,
+            max_age_days: 30,
+        }
+    }
+
     #[test]
     fn validates_relay_urls() {
-        assert!(CoordinatorConfig::default().validate().is_ok());
+        assert!(config(vec!["wss://relay.contextvm.org".into()])
+            .validate()
+            .is_ok());
+        assert!(config(vec!["https://relay.example.com".into()])
+            .validate()
+            .is_err());
+    }
 
-        let config = CoordinatorConfig {
-            relay_urls: vec!["https://relay.example.com".into()],
-            ..CoordinatorConfig::default()
-        };
-        assert!(config.validate().is_err());
+    // CordnService.kt reads and rewrites this file by hand; a renamed field
+    // would silently empty the identity panel instead of failing.
+    #[test]
+    fn status_file_uses_the_keys_kotlin_reads() {
+        let json = serde_json::to_string(&ServiceStatus {
+            state: "running".into(),
+            public_key: Some("ab".into()),
+            last_error: None,
+            battery_exempt: true,
+        })
+        .unwrap();
+        assert!(json.contains(r#""state":"running""#));
+        assert!(json.contains(r#""publicKey":"ab""#));
+        assert!(json.contains(r#""lastError":null"#));
+        assert!(!json.contains("batteryExempt"));
     }
 }
