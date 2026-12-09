@@ -1,6 +1,6 @@
 [package]
 name = "cordn-coordinator-app"
-version = "0.5.2"
+version = "0.6.0"
 description = "Run a cordn MLS delivery coordinator on Android"
 authors = ["Cordn contributors"]
 license = "MIT"
